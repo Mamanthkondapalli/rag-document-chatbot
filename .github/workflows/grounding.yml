@@ -1,0 +1,23 @@
+name: Citation contract
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  offline-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install offline contract dependencies
+        run: pip install fastapi==0.111.1 pydantic==2.8.2 httpx==0.27.2 python-dotenv==1.0.1
+      - name: Test citation contract and REST API
+        run: python -m unittest discover -s tests -v

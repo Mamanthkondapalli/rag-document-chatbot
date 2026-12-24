@@ -1,7 +1,9 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-from contextlib import asynccontextmanager
-from retriever import build_chain, query
+
+from .retriever import build_chain, query
 
 chain = None
 
@@ -10,19 +12,30 @@ chain = None
 async def lifespan(app: FastAPI):
     global chain
     chain = build_chain()
-    yield
+    try:
+        yield
+    finally:
+        chain = None
 
 
-app = FastAPI(title="RAG Document Chatbot", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="RAG Document Chatbot", version="1.1.0", lifespan=lifespan)
 
 
 class QuestionRequest(BaseModel):
     question: str
 
 
+class Citation(BaseModel):
+    id: str
+    source: str
+    quote: str
+
+
 class AnswerResponse(BaseModel):
     answer: str
     sources: list[str]
+    citations: list[Citation]
+    abstained: bool
 
 
 @app.get("/health")
@@ -34,5 +47,11 @@ def health():
 def ask(req: QuestionRequest):
     if not req.question.strip():
         raise HTTPException(status_code=400, detail="Question cannot be empty")
-    result = query(chain, req.question)
+    if chain is None:
+        raise HTTPException(status_code=503, detail="Retrieval service unavailable")
+    try:
+        result = query(chain, req.question)
+    except Exception:
+        # Provider/index failures are not an evidence-based abstention.
+        raise HTTPException(status_code=503, detail="Retrieval service unavailable") from None
     return AnswerResponse(**result)
