@@ -67,17 +67,45 @@ def _unique_object(pairs):
 
 
 def query(chain: GroundedChain, question: str) -> dict:
+    return _query(chain, question)
+
+
+def query_for_release_gate(chain: GroundedChain, question: str) -> dict:
+    """Export document-level IDs from the actual evidence-validation path.
+
+    Opt-in evaluation only: every retrieved chunk must have a stable
+    metadata["document_id"]. IDs are deduplicated in first-occurrence order.
+    Blank chunks still count as retrieved, but cannot support a citation.
+    Provider/index failures propagate; never turn them into clean exports.
+    """
+    export = {"ranked": [], "citations": []}
+    _query(chain, question, export)
+    return export
+
+
+def _query(chain: GroundedChain, question: str, export: dict | None = None) -> dict:
     if not isinstance(question, str) or not question.strip():
         raise ValueError("Question cannot be empty")
 
     evidence = {}
+    document_ids = {}
+    ranked_seen = set()
     for doc in chain.retrieve(question.strip()):
+        if export is not None:
+            document_id = doc.metadata.get("document_id")
+            if not isinstance(document_id, str) or not document_id or document_id.strip() != document_id:
+                raise ValueError("Every retrieved chunk needs a nonblank, stable document_id")
+            if document_id not in ranked_seen:
+                export["ranked"].append(document_id)
+                ranked_seen.add(document_id)
         text = doc.page_content
         if not isinstance(text, str) or not text.strip():
             continue
         sid = f"S{len(evidence) + 1}"
         source = doc.metadata.get("source") or "unknown"
         evidence[sid] = {"source": str(source), "text": text}
+        if export is not None:
+            document_ids[sid] = document_id
 
     # No evidence means no generation, avoiding pointless LLM calls.
     if not evidence:
@@ -112,6 +140,8 @@ def query(chain: GroundedChain, question: str) -> dict:
             validated.append({"id": sid, "source": evidence[sid]["source"], "quote": quote})
             seen.add(key)
 
+    if export is not None:
+        export["citations"] = list(dict.fromkeys(document_ids[c["id"]] for c in validated))
     sources = list(dict.fromkeys(c["source"] for c in validated))
     return {"answer": answer.strip(), "sources": sources, "citations": validated, "abstained": False}
 
