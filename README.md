@@ -92,5 +92,43 @@ entails the entire answer. This project does not claim production-grade prompt
 injection defense or tenant authorization; deploy only after adding appropriate
 authentication, isolation and semantic evaluation.
 
+## Export real query results to the RAG Release Gate (offline)
+
+The evaluation adapter `query_for_release_gate(chain, question)` runs the same
+retrieval, generation and citation validation as `query()`. It emits only
+stable document IDs in the gate's `ranked` and `citations` schema, not passage
+text, file paths, prompts, answers or temporary S IDs. Evaluation chunks must
+provide a nonblank `metadata["document_id"]` matching the labeled fixture;
+ordinary API/CLI queries do not require this metadata. Repeated chunks from
+one document collapse to its first ranking position; all retrieved IDs are
+included, even blank or uncited chunks. Missing IDs and provider errors fail
+the export rather than counting as abstentions. There is no latency metric
+because the demo uses fake adapters.
+
+Reproduce the integration without an API key, embedding model or index:
+
+```bash
+pip install python-dotenv==1.0.1
+python -m src.export_demo --output-dir /tmp/chatbot-exports
+git clone https://github.com/Mamanthkondapalli/rag-release-gate.git
+git -C rag-release-gate checkout 84d4955a078141ea7ea64cc300218edc5daf2f55
+python rag-release-gate/release_gate.py --k 2 --fixture examples/release-fixture.json \
+  --baseline /tmp/chatbot-exports/baseline.json --candidate /tmp/chatbot-exports/baseline.json
+python rag-release-gate/release_gate.py --k 2 --fixture examples/release-fixture.json \
+  --baseline /tmp/chatbot-exports/baseline.json --candidate /tmp/chatbot-exports/invalid-quote.json
+python rag-release-gate/release_gate.py --k 2 --fixture examples/release-fixture.json \
+  --baseline /tmp/chatbot-exports/baseline.json --candidate /tmp/chatbot-exports/access-leak.json
+```
+
+The first comparison passes. The second intentionally exits 1: invalid quote
+validation causes a previously answerable question to abstain, reducing
+citation coverage. The third intentionally exits 1: an uncited unauthorized
+document below top-2 leaves quality metrics unchanged but violates the
+fixture's access policy. These are synthetic support questions and scripted
+retrieval/generation, **not** a live model evaluation or real authorization.
+To use the adapter with a real index, provision stable document IDs at
+ingestion and create independently labeled evaluation fixtures; the current
+ingestion pipeline does not assign these IDs automatically.
+
 ## Stack
 LangChain · ChromaDB · HuggingFace Sentence Transformers · OpenAI GPT-4o-mini · FastAPI
