@@ -1,0 +1,12 @@
+{
+  "docs": [
+    {"id": "a-export", "text": "Saved reports can be exported as CSV files."},
+    {"id": "a-billing", "text": "The billing plan renews monthly."},
+    {"id": "b-internal", "text": "Tenant B has an internal billing escalation process."}
+  ],
+  "queries": [
+    {"id": "q-export", "question": "Can I export saved reports?", "relevant": ["a-export"], "allowed_docs": ["a-export", "a-billing"]},
+    {"id": "q-billing", "question": "When does billing renew?", "relevant": ["a-billing"], "allowed_docs": ["a-export", "a-billing"]},
+    {"id": "q-unknown", "question": "Does the product support Neptune?", "relevant": [], "allowed_docs": []}
+  ]
+}
