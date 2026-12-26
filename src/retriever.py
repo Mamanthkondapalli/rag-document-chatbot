@@ -1,6 +1,11 @@
 """Local retrieval plus an explicit, fail-closed evidence contract."""
 import json
 import os
+import sys
+import time
+import uuid
+from contextlib import contextmanager
+from threading import Lock
 from dataclasses import dataclass
 from typing import Callable, Sequence, Any
 
@@ -66,8 +71,80 @@ def _unique_object(pairs):
     return result
 
 
-def query(chain: GroundedChain, question: str) -> dict:
-    return _query(chain, question)
+_trace_write_lock = Lock()
+
+
+def _stderr_trace(event: dict) -> None:
+    # One JSON line, even when multiple API requests finish concurrently.
+    with _trace_write_lock:
+        sys.stderr.write(json.dumps(event, separators=(",", ":")) + "\n")
+        sys.stderr.flush()
+
+
+def _configured_trace_sink():
+    return _stderr_trace if os.getenv("RAG_TRACE") == "1" else None
+
+
+class _QueryTrace:
+    """Only internal counts, bounded outcome codes, and monotonic timings."""
+
+    def __init__(self, sink):
+        self.sink = sink
+        self.started = time.perf_counter_ns() if sink is not None else None
+        self.timings = dict.fromkeys(("retrieval_ms", "generation_ms", "validation_ms"))
+        self.retrieved_chunks = 0
+        self.usable_chunks = 0
+        self.validated_citations = 0
+        self.outcome = "error"
+        self.reason = "unexpected_error"
+
+    @contextmanager
+    def phase(self, name):
+        started = time.perf_counter_ns() if self.sink is not None else None
+        try:
+            yield
+        except Exception:
+            self.reason = name + "_error"
+            raise
+        finally:
+            if started is not None:
+                self.timings[name + "_ms"] = round((time.perf_counter_ns() - started) / 1_000_000, 3)
+
+    def abstain(self, reason):
+        self.outcome, self.reason = "abstained", reason
+        return _abstain()
+
+    def emit(self):
+        if self.sink is None:
+            return
+        # Best effort: an observability failure must not replace answers or 503s.
+        try:
+            self.sink({
+                "event": "rag.query.v1",
+                "request_id": uuid.uuid4().hex,
+                "outcome": self.outcome,
+                "reason": self.reason,
+                "retrieved_chunks": self.retrieved_chunks,
+                "usable_chunks": self.usable_chunks,
+                "validated_citations": self.validated_citations,
+                **self.timings,
+                "total_ms": round((time.perf_counter_ns() - self.started) / 1_000_000, 3),
+            })
+        except Exception:
+            pass
+
+
+def trace_rejected_request(*, invalid_question: bool):
+    """Record a known API preflight failure without accepting request data."""
+    trace = _QueryTrace(_configured_trace_sink())
+    trace.reason = "invalid_request" if invalid_question else "service_unavailable"
+    trace.emit()
+
+
+def query(chain: GroundedChain, question: str, *, trace_sink=None) -> dict:
+    """Normal query; opt-in traces are separate from its public result."""
+    sink = _configured_trace_sink() if trace_sink is None else trace_sink
+    return _query(chain, question, trace_sink=sink)
 
 
 def query_for_release_gate(chain: GroundedChain, question: str) -> dict:
@@ -83,67 +160,86 @@ def query_for_release_gate(chain: GroundedChain, question: str) -> dict:
     return export
 
 
-def _query(chain: GroundedChain, question: str, export: dict | None = None) -> dict:
+def _query(chain: GroundedChain, question: str, export: dict | None = None, *, trace_sink=None) -> dict:
+    trace = _QueryTrace(trace_sink)
+    try:
+        return _execute_query(chain, question, export, trace)
+    finally:
+        trace.emit()
+
+
+def _execute_query(chain, question, export, trace) -> dict:
     if not isinstance(question, str) or not question.strip():
+        trace.reason = "invalid_request"
         raise ValueError("Question cannot be empty")
 
     evidence = {}
     document_ids = {}
     ranked_seen = set()
-    for doc in chain.retrieve(question.strip()):
-        if export is not None:
-            document_id = doc.metadata.get("document_id")
-            if not isinstance(document_id, str) or not document_id or document_id.strip() != document_id:
-                raise ValueError("Every retrieved chunk needs a nonblank, stable document_id")
-            if document_id not in ranked_seen:
-                export["ranked"].append(document_id)
-                ranked_seen.add(document_id)
-        text = doc.page_content
-        if not isinstance(text, str) or not text.strip():
-            continue
-        sid = f"S{len(evidence) + 1}"
-        source = doc.metadata.get("source") or "unknown"
-        evidence[sid] = {"source": str(source), "text": text}
-        if export is not None:
-            document_ids[sid] = document_id
+    with trace.phase("retrieval"):
+        for doc in chain.retrieve(question.strip()):
+            trace.retrieved_chunks += 1
+            if export is not None:
+                document_id = doc.metadata.get("document_id")
+                if not isinstance(document_id, str) or not document_id or document_id.strip() != document_id:
+                    raise ValueError("Every retrieved chunk needs a nonblank, stable document_id")
+                if document_id not in ranked_seen:
+                    export["ranked"].append(document_id)
+                    ranked_seen.add(document_id)
+            text = doc.page_content
+            if not isinstance(text, str) or not text.strip():
+                continue
+            sid = f"S{len(evidence) + 1}"
+            source = doc.metadata.get("source") or "unknown"
+            evidence[sid] = {"source": str(source), "text": text}
+            trace.usable_chunks += 1
+            if export is not None:
+                document_ids[sid] = document_id
 
     # No evidence means no generation, avoiding pointless LLM calls.
     if not evidence:
-        return _abstain()
+        return trace.abstain("no_evidence")
 
-    payload = {"question": question.strip(), "evidence": [
-        {"id": sid, "text": passage["text"]} for sid, passage in evidence.items()
-    ]}
-    raw = chain.generate([("system", SYSTEM_PROMPT), ("human", json.dumps(payload, ensure_ascii=False))])
-    try:
-        result = json.loads(raw, object_pairs_hook=_unique_object)
-    except (TypeError, ValueError):
-        return _abstain()
-    if not isinstance(result, dict) or set(result) != {"answer", "citations"}:
-        return _abstain()
-    answer = result.get("answer")
-    citations = result.get("citations")
-    if not isinstance(answer, str) or not answer.strip() or not isinstance(citations, list) or not citations:
-        return _abstain()
+    with trace.phase("generation"):
+        payload = {"question": question.strip(), "evidence": [
+            {"id": sid, "text": passage["text"]} for sid, passage in evidence.items()
+        ]}
+        raw = chain.generate([("system", SYSTEM_PROMPT), ("human", json.dumps(payload, ensure_ascii=False))])
+    with trace.phase("validation"):
+        try:
+            result = json.loads(raw, object_pairs_hook=_unique_object)
+        except (TypeError, ValueError):
+            return trace.abstain("malformed_response")
+        if not isinstance(result, dict) or set(result) != {"answer", "citations"}:
+            return trace.abstain("malformed_response")
+        answer = result.get("answer")
+        citations = result.get("citations")
+        if answer is None and citations == []:
+            return trace.abstain("model_abstained")
+        if not isinstance(answer, str) or not answer.strip() or not isinstance(citations, list) or not citations:
+            return trace.abstain("malformed_response")
 
-    validated = []
-    seen = set()
-    for citation in citations:
-        if not isinstance(citation, dict) or set(citation) != {"id", "quote"}:
-            return _abstain()
-        sid, quote = citation.get("id"), citation.get("quote")
-        if (not isinstance(sid, str) or sid not in evidence or
-                not isinstance(quote, str) or not quote.strip() or quote not in evidence[sid]["text"]):
-            return _abstain()
-        key = (sid, quote)
-        if key not in seen:
-            validated.append({"id": sid, "source": evidence[sid]["source"], "quote": quote})
-            seen.add(key)
+        validated = []
+        seen = set()
+        for citation in citations:
+            if not isinstance(citation, dict) or set(citation) != {"id", "quote"}:
+                return trace.abstain("invalid_citation")
+            sid, quote = citation.get("id"), citation.get("quote")
+            if (not isinstance(sid, str) or sid not in evidence or
+                    not isinstance(quote, str) or not quote.strip() or quote not in evidence[sid]["text"]):
+                return trace.abstain("invalid_citation")
+            key = (sid, quote)
+            if key not in seen:
+                validated.append({"id": sid, "source": evidence[sid]["source"], "quote": quote})
+                seen.add(key)
 
-    if export is not None:
-        export["citations"] = list(dict.fromkeys(document_ids[c["id"]] for c in validated))
-    sources = list(dict.fromkeys(c["source"] for c in validated))
-    return {"answer": answer.strip(), "sources": sources, "citations": validated, "abstained": False}
+        if export is not None:
+            export["citations"] = list(dict.fromkeys(document_ids[c["id"]] for c in validated))
+        sources = list(dict.fromkeys(c["source"] for c in validated))
+        response = {"answer": answer.strip(), "sources": sources, "citations": validated, "abstained": False}
+        trace.validated_citations = len(validated)
+        trace.outcome, trace.reason = "answered", "validated_citations"
+        return response
 
 
 if __name__ == "__main__":

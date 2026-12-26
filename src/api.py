@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-from .retriever import build_chain, query
+from .retriever import build_chain, query, trace_rejected_request
 
 chain = None
 
@@ -46,8 +46,10 @@ def health():
 @app.post("/ask", response_model=AnswerResponse)
 def ask(req: QuestionRequest):
     if not req.question.strip():
+        trace_rejected_request(invalid_question=True)
         raise HTTPException(status_code=400, detail="Question cannot be empty")
     if chain is None:
+        trace_rejected_request(invalid_question=False)
         raise HTTPException(status_code=503, detail="Retrieval service unavailable")
     try:
         result = query(chain, req.question)
