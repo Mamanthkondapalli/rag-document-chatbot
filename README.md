@@ -7,13 +7,13 @@ Retrieval-Augmented Generation (RAG) pipeline that lets you chat with your own P
 ```
 Documents (PDF/TXT)
       ↓
-  PyPDF + LangChain loaders
+  PyPDF + LangChain loaders (stable document IDs)
       ↓
   RecursiveCharacterTextSplitter (512 characters, 64 overlap)
       ↓
   HuggingFace all-MiniLM-L6-v2 embeddings
       ↓
-  ChromaDB vector store (local, persistent)
+  ChromaDB vector store (persistent, stable chunk IDs)
       ↓
   MMR retrieval (top-5, diversity-optimized)
       ↓
@@ -50,6 +50,49 @@ uvicorn src.api:app --reload
 # POST /ask  {"question": "What does the document say about X?"}
 ```
 
+## Repeatable ingestion and stable evaluation IDs
+
+Every nonempty source gets a deterministic `document_id` derived from its path
+relative to the docs root (POSIX separators). All chunks and PDF pages from that
+source share the ID; files with the same basename in separate directories do
+not. The ID survives content edits and relocation of the corpus root, but a
+rename changes the ID. The API/CLI still expose the `source` field; for new
+indexes it is the stable root-relative path (e.g. `policies/export.txt`).
+
+Chunks get deterministic IDs from the document ID, page, chunk position and
+text. Reingesting identical input does not duplicate or re-embed chunks.
+When a present source changes, ingestion first upserts new/changed chunks and
+then removes obsolete managed chunks belonging to that source. A loader failure
+or an entirely blank source fails before vectorstore writes. Empty PDF pages
+are ignored. Hidden files and symlinks are not ingested.
+
+Limitations and safe migration:
+
+- One Chroma collection is one logical corpus. Removed/renamed files are not
+  silently purged; start a fresh index to remove their previous chunks.
+- Existing random-ID/pre-upgrade records are not modified automatically.
+  Choose a new `CHROMA_PATH` in `.env` and reingest from the original source files.
+- Use a new index when changing embedding models/configurations. Stable IDs
+  are corpus identities, not access controls or a privacy/anonymization guarantee.
+- Reindexing is a local, single-writer workflow, not an atomic transaction.
+  A failed write may leave partially updated chunks; retry from the same
+  source corpus. Pause concurrent query/ingestion work if consistency matters.
+
+Reproduce with actual PDF/TXT loaders, splitting, persistence, and MMR retrieval
+using tiny deterministic local test embeddings instead of a downloaded model:
+
+```bash
+pip install langchain==0.2.13 langchain-community==0.2.12 langchain-core==0.2.30 \
+  chromadb==0.5.3 pypdf==4.3.1 numpy==1.26.4 posthog==5.4.0 python-dotenv==1.0.1
+ANONYMIZED_TELEMETRY=False python -m unittest discover -s tests -p 'test_ingestion.py' -v
+```
+
+The integration tests exercise duplicate basenames, relocated roots, PDF page
+identity, unchanged and edited reingestion, loader/upsert failures, old-index
+refusal, and export of a document ID through the actual Chroma retrieval path.
+Synthetic embeddings and a scripted response validate the indexing/citation
+contract, not actual embedding quality, live GPT answers, or authorization.
+
 ## Evidence-first response contract
 
 The retrieval adapter assigns temporary IDs (`S1`, `S2`, …) to nonempty
@@ -84,8 +127,10 @@ pip install fastapi==0.111.1 pydantic==2.8.2 httpx==0.27.2 python-dotenv==1.0.1
 python -m unittest discover -s tests -v
 ```
 
-The suite tests successful evidence matching, nonexistent IDs, fabricated
-quotes, empty retrieval, malformed output and HTTP endpoint behavior. It uses
+The citation/export suite tests successful evidence matching, nonexistent IDs, fabricated
+quotes, empty retrieval, malformed output and HTTP endpoint behavior. The ingestion
+tests are skipped in this minimal setup unless their local index dependencies
+are installed using the command above. Citation and export tests use
 synthetic documents and fake adapters, not actual GPT calls. Exact quotation
 matching proves the citation exists in retrieved text, **not** that its meaning
 entails the entire answer. This project does not claim production-grade prompt
@@ -126,9 +171,12 @@ citation coverage. The third intentionally exits 1: an uncited unauthorized
 document below top-2 leaves quality metrics unchanged but violates the
 fixture's access policy. These are synthetic support questions and scripted
 retrieval/generation, **not** a live model evaluation or real authorization.
-To use the adapter with a real index, provision stable document IDs at
-ingestion and create independently labeled evaluation fixtures; the current
-ingestion pipeline does not assign these IDs automatically.
+To use the adapter with a newly ingested index, independently label evaluation
+queries against the corresponding source-level IDs (for example,
+`from src.ingest import document_id; document_id("tenant/export.txt")`).
+Ingestion now assigns those deterministic IDs to all chunks; use a fresh
+index if migrating from an older pre-ID collection. The synthetic fixture above
+retains its hand-labeled IDs because it tests the scripted retrieval path.
 
 ## Stack
 LangChain · ChromaDB · HuggingFace Sentence Transformers · OpenAI GPT-4o-mini · FastAPI
