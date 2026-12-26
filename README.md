@@ -137,6 +137,56 @@ entails the entire answer. This project does not claim production-grade prompt
 injection defense or tenant authorization; deploy only after adding appropriate
 authentication, isolation and semantic evaluation.
 
+## Opt-in query diagnostics (content-free JSONL)
+
+Set `RAG_TRACE=1` in `.env` or the process environment to emit one JSON event
+per processed `/ask` request or CLI query to stderr, without changing the
+answer or HTTP response. Tracing is off by default. The evaluation export
+intentionally remains untraced and deterministic.
+
+```bash
+RAG_TRACE=1 uvicorn src.api:app --reload
+# Or: RAG_TRACE=1 python src/retriever.py
+# Run the actual query contract on synthetic success and failure adapters (no API key):
+python -m src.trace_demo
+```
+
+Each `rag.query.v1` event includes an opaque random request ID, an outcome
+(`answered`, `abstained`, `error`), and a bounded diagnostic reason. Counts
+include retrieved chunks (including blanks), usable evidence chunks, and
+unique validated citations (zero on abstention/error). Retrieval, generation,
+validation, and total duration are monotonic elapsed milliseconds; skipped
+stages are null. Counts can be partial if retrieval fails mid-stream. The
+seven synthetic demo cases show:
+
+| Outcome | Diagnostic reason | Operational interpretation |
+|---|---|---|
+| answered | `validated_citations` | Citation-checked response |
+| abstained | `no_evidence` | Nothing usable retrieved; generation skipped |
+| abstained | `model_abstained` | Model returned an explicit abstention |
+| abstained | `malformed_response` | Invalid or ambiguous model response |
+| abstained | `invalid_citation` | Citation rejected; fail closed |
+| error | `retrieval_error` | Retrieval/evidence preparation failed |
+| error | `generation_error` | Generation failed |
+
+The endpoint also records blank-question `invalid_request` and uninitialized
+chain `service_unavailable` preflight errors. Unexpected validation failures
+use `validation_error`; other unexpected execution errors use
+`unexpected_error`. Requests rejected by FastAPI schema validation (422) do
+not reach this query path and are not traced.
+
+The event schema deliberately excludes questions, document text, source paths,
+stable document IDs, prompts, answers, quotes, raw model output, and exception
+details. An opaque ID distinguishes individual events without hashing sensitive inputs;
+it is not returned to clients or propagated across services. Trace sink
+ordinary exceptions are best-effort and never replace a response or provider
+error, but synchronous stderr writes can add latency and have no timeout.
+Counts can still reveal request activity; apply retention and access controls
+before collection. These are local query-execution diagnostics, not end-to-end
+HTTP latency, provider monitoring, authentication, or a production telemetry
+pipeline. Other server/provider logs are outside this schema; the synthetic
+demo timings demonstrate instrumentation, not performance.
+
 ## Export real query results to the RAG Release Gate (offline)
 
 The evaluation adapter `query_for_release_gate(chain, question)` runs the same
