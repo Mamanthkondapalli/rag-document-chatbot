@@ -228,5 +228,61 @@ Ingestion now assigns those deterministic IDs to all chunks; use a fresh
 index if migrating from an older pre-ID collection. The synthetic fixture above
 retains its hand-labeled IDs because it tests the scripted retrieval path.
 
+## Scoped support-tool demo (offline)
+
+This separate synthetic workflow demonstrates how I would put a strict tool
+boundary around a RAG-generated support draft. It uses the same
+`src.retriever.query` citation validation as the chatbot, with a scripted local
+retrieval/generation adapter and a mock ticket store. It does not contact any
+enterprise service, embedding model, or LLM API.
+
+```bash
+python -m src.support_demo approved-replay
+python -m src.support_demo cross-tenant
+python -m src.support_demo no-approval
+python -m src.support_demo connector-retry
+python -m src.support_demo conflict
+python -m unittest discover -s tests -p test_support_workflow.py -v
+```
+
+A host-provided actor context scopes the ticket lookup before retrieval. The
+requester and a separate, same-tenant reviewer can inspect an immutable draft
+and its validated evidence; only the reviewer can issue a grant for that
+specific draft, recording reviewer identity in memory. A candidate
+`attach_draft` tool call has a strict Pydantic schema with no role, tenant, approver or free-form answer field. The write guard checks
+current requester read/write scopes, requester identity, tenant, ticket and
+approval binding before considering idempotency. A single lock protects the
+mock append and receipt: the same key + same call returns a replay; reuse for
+a different approved draft is a conflict; a second key cannot attach the same
+draft again. A simulated pre-write connector error leaves zero writes and
+can be retried. The demo reports only outcome codes and counts.
+
+| Synthetic scenario | Observed outcome | Writes |
+|---|---|---:|
+| `approved-replay` | attach, replay, reject second key | 1 |
+| `cross-tenant` | denied before retrieval (0 retrieval calls) | 0 |
+| `no-approval` / `self-approval` | approval required | 0 |
+| `revoked-scope` / `invalid-schema` | denied / invalid call | 0 |
+| `abstain` / `provider-failure` / `generation-failure` | no draft | 0 |
+| `connector-retry` | failure before write, retry, replay | 1 |
+| `conflict` | first attach, conflicting key rejected | 1 |
+
+The tests also exercise 64 concurrent identical calls (one in-memory attach,
+63 replays), invalid citations, cross-tenant reviewer/write access, immutable
+evidence and scope rechecking on replay. The existing chatbot API/CLI and
+release export are unchanged; the demo is a separate CLI.
+
+**Limits:** This is a single-process, in-memory simulation of a tool contract,
+not an actual Salesforce/ServiceNow integration, persistent audit log,
+human-review interface, authentication provider, LLM tool-calling orchestration or production
+authorization layer. Actor identity and scopes, approver decisions and
+`chain_for(ticket)` are trusted host inputs; the ticket lookup is tenant-scoped
+but the adapter does not enforce tenant isolation on arbitrary returned
+documents. The citation contract validates verbatim quote presence, not
+semantic entailment. The flow rechecks requester scopes on every execution but
+does not support approval expiry/revocation, persistent receipts, distributed
+atomicity, ambiguous remote writes or automatic retries. The pre-write failure
+is deliberately synthetic. No production or customer-outcome metrics are claimed.
+
 ## Stack
 LangChain · ChromaDB · HuggingFace Sentence Transformers · OpenAI GPT-4o-mini · FastAPI
