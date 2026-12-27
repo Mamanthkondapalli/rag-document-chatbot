@@ -1,0 +1,96 @@
+"""Run an offline, synthetic support-tool contract through the real query path."""
+
+import argparse
+import json
+from dataclasses import dataclass
+
+from .retriever import GroundedChain
+from .support_workflow import Actor, SupportWorkflow, Ticket
+
+
+@dataclass
+class Document:
+    page_content: str
+    metadata: dict
+
+
+def run_demo(scenario: str) -> dict:
+    requester = Actor("tenant-a", "agent", frozenset({"support:read", "support:write"}))
+    approver = Actor("tenant-a", "reviewer", frozenset({"support:read", "support:approve"}))
+    foreign = Actor("tenant-b", "agent", requester.scopes)
+    readonly = Actor("tenant-a", "agent", frozenset({"support:read"}))
+    self_approver = Actor("tenant-a", "agent", requester.scopes | {"support:approve"})
+    reads = []
+
+    def chain_for(ticket):
+        reads.append(ticket.ticket_id)
+        text = "Reset the sample token in the account settings."
+        def retrieve(_question):
+            if scenario == "provider-failure":
+                raise RuntimeError("synthetic provider failure")
+            return [] if scenario == "abstain" else [Document(text, {"source": "synthetic-policy"})]
+        def generate(_messages):
+            if scenario == "generation-failure":
+                raise RuntimeError("synthetic generation failure")
+            return json.dumps({"answer": text, "citations": [{"id": "S1", "quote": text}]})
+        return GroundedChain(retrieve=retrieve, generate=generate)
+
+    workflow = SupportWorkflow([Ticket("tenant-a", "T1", "How do I reset my token?")], chain_for)
+    codes = []
+    def record(outcome):
+        codes.append(outcome.code)
+        return outcome
+
+    if scenario == "cross-tenant":
+        record(workflow.prepare(foreign, "T1"))
+    else:
+        draft = record(workflow.prepare(requester, "T1"))
+        if draft.code == "draft_ready":
+            if scenario == "self-approval":
+                record(workflow.approve(self_approver, draft.draft_id))
+            if scenario in ("no-approval", "self-approval"):
+                grant = None
+            else:
+                # Synthetic reviewer decision after inspecting the exact stored draft.
+                assert workflow.review_draft(approver, draft.draft_id) is not None
+                grant = record(workflow.approve(approver, draft.draft_id))
+            call = {"tool": "attach_draft", "ticket_id": "T1", "draft_id": draft.draft_id,
+                    "approval_id": grant.approval_id if grant else "missing", "idempotency_key": "key-1"}
+            if scenario == "invalid-schema":
+                record(workflow.execute(requester, {**call, "tenant": "tenant-a"}))
+            elif scenario == "revoked-scope":
+                record(workflow.execute(readonly, call))
+            elif scenario == "connector-retry":
+                record(workflow.execute(requester, call, fail_before_write=True))
+                record(workflow.execute(requester, call))
+                record(workflow.execute(requester, call))
+            elif scenario == "conflict":
+                record(workflow.execute(requester, call))
+                second = record(workflow.prepare(requester, "T1"))
+                second_grant = record(workflow.approve(approver, second.draft_id))
+                record(workflow.execute(requester, {**call, "draft_id": second.draft_id,
+                                                   "approval_id": second_grant.approval_id}))
+            else:
+                record(workflow.execute(requester, call))
+                if scenario == "approved-replay":
+                    record(workflow.execute(requester, call))
+                    record(workflow.execute(requester, {**call, "idempotency_key": "key-2"}))
+
+    return {"scenario": scenario, "outcomes": codes, "retrieval_calls": len(reads),
+            "writes": workflow.write_count, "fixture": "synthetic"}
+
+
+SCENARIOS = ("approved-replay", "cross-tenant", "no-approval", "self-approval",
+             "revoked-scope", "invalid-schema", "abstain", "provider-failure", "generation-failure",
+             "connector-retry", "conflict")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scenario", choices=SCENARIOS)
+    args = parser.parse_args()
+    print(json.dumps(run_demo(args.scenario), sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
