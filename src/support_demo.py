@@ -3,6 +3,8 @@
 import argparse
 import json
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .retriever import GroundedChain
 from .support_workflow import Actor, SupportWorkflow, Ticket
@@ -15,6 +17,13 @@ class Document:
 
 
 def run_demo(scenario: str) -> dict:
+    if scenario == "durable-retry":
+        with TemporaryDirectory() as directory:
+            return _run_demo(scenario, Path(directory) / "support.sqlite")
+    return _run_demo(scenario)
+
+
+def _run_demo(scenario: str, db_path: Path | None = None) -> dict:
     requester = Actor("tenant-a", "agent", frozenset({"support:read", "support:write"}))
     approver = Actor("tenant-a", "reviewer", frozenset({"support:read", "support:approve"}))
     foreign = Actor("tenant-b", "agent", requester.scopes)
@@ -35,7 +44,8 @@ def run_demo(scenario: str) -> dict:
             return json.dumps({"answer": text, "citations": [{"id": "S1", "quote": text}]})
         return GroundedChain(retrieve=retrieve, generate=generate)
 
-    workflow = SupportWorkflow([Ticket("tenant-a", "T1", "How do I reset my token?")], chain_for)
+    tickets = [Ticket("tenant-a", "T1", "How do I reset my token?")]
+    workflow = SupportWorkflow(tickets, chain_for, db_path=db_path)
     codes = []
     def record(outcome):
         codes.append(outcome.code)
@@ -64,6 +74,15 @@ def run_demo(scenario: str) -> dict:
                 record(workflow.execute(requester, call, fail_before_write=True))
                 record(workflow.execute(requester, call))
                 record(workflow.execute(requester, call))
+            elif scenario == "durable-retry":
+                record(workflow.execute(requester, call, fail_before_commit=True))
+                assert workflow.write_count == 0
+                record(workflow.execute(requester, call, fail_after_commit=True))
+                # Reopen using a fresh instance and the original tool call, no re-query.
+                workflow = SupportWorkflow(tickets, chain_for, db_path=db_path)
+                record(workflow.execute(readonly, call))
+                record(workflow.execute(requester, call))
+                record(workflow.execute(requester, {**call, "idempotency_key": "new-key"}))
             elif scenario == "conflict":
                 record(workflow.execute(requester, call))
                 second = record(workflow.prepare(requester, "T1"))
@@ -82,7 +101,7 @@ def run_demo(scenario: str) -> dict:
 
 SCENARIOS = ("approved-replay", "cross-tenant", "no-approval", "self-approval",
              "revoked-scope", "invalid-schema", "abstain", "provider-failure", "generation-failure",
-             "connector-retry", "conflict")
+             "connector-retry", "conflict", "durable-retry")
 
 
 def main():

@@ -242,7 +242,8 @@ python -m src.support_demo cross-tenant
 python -m src.support_demo no-approval
 python -m src.support_demo connector-retry
 python -m src.support_demo conflict
-python -m unittest discover -s tests -p test_support_workflow.py -v
+python -m src.support_demo durable-retry
+python -m unittest discover -s tests -p "test_support*.py" -v
 ```
 
 A host-provided actor context scopes the ticket lookup before retrieval. The
@@ -272,17 +273,52 @@ The tests also exercise 64 concurrent identical calls (one in-memory attach,
 evidence and scope rechecking on replay. The existing chatbot API/CLI and
 release export are unchanged; the demo is a separate CLI.
 
-**Limits:** This is a single-process, in-memory simulation of a tool contract,
-not an actual Salesforce/ServiceNow integration, persistent audit log,
+### Local durable mock and lost acknowledgement
+
+The default remains the in-memory tool contract. Passing a trusted filesystem
+`db_path` to `SupportWorkflow` stores immutable drafts, approvals and mock
+attachments in a SQLite database. The attachment row is also its receipt,
+with a unique (tenant, requester, key) and unique draft ID. Scope, requester,
+ticket availability in the supplied catalog and binding to a reviewer grant
+are rechecked before replay; a serialized SQLite transaction protects the
+lookup and insert. Do not regenerate or use a new key to resolve an unknown
+write result: retry the exact authorized call. A replay means the same local
+mock attachment exists, not that another external service accepted it.
+
+```bash
+python -m src.support_demo durable-retry
+```
+
+The demo creates a temporary database, rolls back after an insert, then
+simulates a lost response after a successful commit. A fresh workflow opens
+the same file and denies a replay with removed write scope before an authorized
+retry finds the receipt. A different key is rejected. Observed synthetic
+outcomes: `draft_ready → approved → connector_unavailable → write_outcome_unknown
+→ not_authorized → replayed → already_attached`; one retrieval and one local
+mock attachment. Tests also use a separate Python interpreter to reconcile the
+committed receipt and an abruptly terminated interpreter after insert but before
+commit (zero attachments after reopen). Concurrent calls across eight
+independent instances for two tenant namespaces yield two mock attachments
+and 62 replays from 64 calls. A held SQLite write lock returns
+`write_outcome_unknown`, never a false success; same-call retry works once the
+lock clears.
+
+**Limits:** This is a synthetic local tool contract,
+not an actual Salesforce/ServiceNow integration, production audit log,
 human-review interface, authentication provider, LLM tool-calling orchestration or production
 authorization layer. Actor identity and scopes, approver decisions and
 `chain_for(ticket)` are trusted host inputs; the ticket lookup is tenant-scoped
 but the adapter does not enforce tenant isolation on arbitrary returned
 documents. The citation contract validates verbatim quote presence, not
 semantic entailment. The flow rechecks requester scopes on every execution but
-does not support approval expiry/revocation, persistent receipts, distributed
-atomicity, ambiguous remote writes or automatic retries. The pre-write failure
-is deliberately synthetic. No production or customer-outcome metrics are claimed.
+does not support approval expiry/revocation, ticket revisions, distributed
+atomicity, reconciliation of a remote vendor write or automatic retries.
+SQLite is an opt-in, trusted local file with plaintext sample draft answers
+and evidence, not a hardened database or an external connector. Storage errors
+during execution return an unknown outcome; setup, draft and approval storage
+errors surface to the caller. The local fault scenarios are deliberately
+synthetic; no power-loss or external service recovery guarantee, production
+or customer-outcome metrics are claimed.
 
 ## Stack
 LangChain · ChromaDB · HuggingFace Sentence Transformers · OpenAI GPT-4o-mini · FastAPI
