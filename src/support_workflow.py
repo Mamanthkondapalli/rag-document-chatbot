@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from threading import Lock
+from time import time_ns
 from typing import Annotated, Callable, Literal
 from uuid import uuid4
 
@@ -64,6 +65,10 @@ class Approval:
     tenant: str
     reviewer_id: str
     draft_id: str
+    # Older SQLite grants omit both fields. They can identify a committed
+    # receipt, but cannot authorize a new attachment.
+    issued_at_ns: int | None = None
+    expires_at_ns: int | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +82,7 @@ class _MemoryStore:
     def __init__(self):
         self._drafts = {}
         self._approvals = {}
+        self._revoked = set()
         self._receipts = {}
         self._attached = set()
         self._lock = Lock()
@@ -97,6 +103,12 @@ class _MemoryStore:
 
     def put_approval(self, id, approval):
         self._approvals[id] = approval
+
+    def is_revoked(self, approval_id):
+        return approval_id in self._revoked
+
+    def revoke_approval(self, approval_id):
+        self._revoked.add(approval_id)
 
     def get_receipt(self, key):
         return self._receipts.get(key)
@@ -136,6 +148,12 @@ class _SQLiteTransaction:
     def put_approval(self, id, approval):
         self.db.execute("INSERT INTO approvals VALUES (?,?)", (id, json.dumps(asdict(approval))))
 
+    def is_revoked(self, approval_id):
+        return self.db.execute("SELECT 1 FROM revocations WHERE approval_id=?", (approval_id,)).fetchone() is not None
+
+    def revoke_approval(self, approval_id):
+        self.db.execute("INSERT OR IGNORE INTO revocations VALUES (?)", (approval_id,))
+
     def get_receipt(self, key):
         return self.db.execute(
             "SELECT ticket_id,draft_id,approval_id FROM attachments "
@@ -159,6 +177,8 @@ class _SQLiteStore:
         with self.transaction() as store:
             store.db.execute("CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL)")
             store.db.execute("CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL)")
+            store.db.execute("""CREATE TABLE IF NOT EXISTS revocations (
+                approval_id TEXT PRIMARY KEY NOT NULL REFERENCES approvals(id))""")
             store.db.execute("""CREATE TABLE IF NOT EXISTS attachments (
                 tenant TEXT NOT NULL, actor_id TEXT NOT NULL, idem_key TEXT NOT NULL,
                 ticket_id TEXT NOT NULL, draft_id TEXT NOT NULL UNIQUE REFERENCES drafts(id),
@@ -193,7 +213,12 @@ class SupportWorkflow:
     """
 
     def __init__(self, tickets: list[Ticket], chain_for: Callable[[Ticket], GroundedChain],
-                 *, db_path: str | Path | None = None):
+                 *, db_path: str | Path | None = None,
+                 approval_ttl_seconds: int = 300, clock_ns: Callable[[], int] = time_ns):
+        if type(approval_ttl_seconds) is not int or not 1 <= approval_ttl_seconds <= 86400:
+            raise ValueError("Approval TTL must be an integer from 1 to 86400 seconds")
+        self._approval_ttl_ns = approval_ttl_seconds * 1_000_000_000
+        self._clock_ns = clock_ns
         self._tickets = {(t.tenant, t.ticket_id): t for t in tickets}
         self._chain_for = chain_for
         self._store = _MemoryStore() if db_path is None else _SQLiteStore(db_path)
@@ -235,6 +260,13 @@ class SupportWorkflow:
                 return None
             return draft
 
+    def _now(self) -> int | None:
+        try:
+            value = self._clock_ns()
+        except Exception:
+            return None
+        return value if type(value) is int and value >= 0 else None
+
     def approve(self, approver: Actor, draft_id: str) -> Outcome:
         if not {"support:read", "support:approve"} <= approver.scopes:
             return Outcome("not_authorized")
@@ -243,13 +275,41 @@ class SupportWorkflow:
             if (draft is None or draft.tenant != approver.tenant or draft.actor_id == approver.actor_id or
                     (approver.tenant, draft.ticket_id) not in self._tickets):
                 return Outcome("not_authorized")
+            now = self._now()
+            if now is None:
+                return Outcome("approval_unavailable")
             approval_id = uuid4().hex
-            store.put_approval(approval_id, Approval(approver.tenant, approver.actor_id, draft_id))
+            store.put_approval(approval_id, Approval(approver.tenant, approver.actor_id, draft_id,
+                                                      now, now + self._approval_ttl_ns))
             return Outcome("approved", approval_id=approval_id)
+
+    def revoke(self, approver: Actor, approval_id: str) -> Outcome:
+        """Trusted reviewer action; revokes only that grant, never an attachment."""
+        if not {"support:read", "support:approve"} <= approver.scopes:
+            return Outcome("not_authorized")
+        try:
+            with self._store.transaction() as store:
+                approval = store.get_approval(approval_id)
+                if (approval is None or approval.tenant != approver.tenant or
+                        approval.reviewer_id != approver.actor_id):
+                    return Outcome("not_authorized")
+                draft = store.get_draft(approval.draft_id)
+                if (draft is None or draft.tenant != approver.tenant or
+                        draft.actor_id == approver.actor_id or
+                        (approver.tenant, draft.ticket_id) not in self._tickets):
+                    return Outcome("not_authorized")
+                store.revoke_approval(approval_id)
+        except sqlite3.Error:
+            # Safe to retry the same reviewer action. Never claim it succeeded.
+            return Outcome("approval_outcome_unknown")
+        return Outcome("approval_revoked")
 
     def execute(self, actor: Actor, raw_call: dict, *, fail_before_write: bool = False,
                 fail_before_commit: bool = False, fail_after_commit: bool = False) -> Outcome:
-        """Recheck scope/approval before every write or replay.
+        """Recheck scope and grant binding before every write or replay.
+
+        Grant expiry/revocation is checked inside the transaction before a
+        first attachment; it does not hide an exact committed receipt.
 
         Trusted fault flags simulate a failure before write, rollback after insert,
         or loss of the acknowledgement after commit. The last two require SQLite.
@@ -283,6 +343,19 @@ class SupportWorkflow:
                     return Outcome("replayed" if previous == fingerprint else "idempotency_conflict")
                 if store.is_attached(draft.draft_id):
                     return Outcome("already_attached")
+                # Receipt reconciliation is read-only. Expiry/revocation prevents
+                # first writes, not discovery of an already committed receipt.
+                if store.is_revoked(call.approval_id):
+                    return Outcome("approval_revoked")
+                if (type(approval.issued_at_ns) is not int or type(approval.expires_at_ns) is not int or
+                        not 0 <= approval.issued_at_ns < approval.expires_at_ns <=
+                        approval.issued_at_ns + 86400 * 1_000_000_000):
+                    return Outcome("approval_required")
+                now = self._now()  # evaluate only after obtaining the write lock
+                if now is None or now < approval.issued_at_ns:
+                    return Outcome("approval_unavailable")
+                if now >= approval.expires_at_ns:
+                    return Outcome("approval_expired")
                 if fail_before_write:
                     return Outcome("connector_unavailable")
                 store.record_attachment(key, fingerprint)
