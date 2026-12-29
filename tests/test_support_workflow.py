@@ -138,6 +138,11 @@ class SupportWorkflowTests(unittest.TestCase):
             "generation-failure": (["query_unavailable"], 1, 0),
             "connector-retry": (["draft_ready", "approved", "connector_unavailable", "attached", "replayed"], 1, 1),
             "durable-retry": (["draft_ready", "approved", "connector_unavailable", "write_outcome_unknown", "not_authorized", "replayed", "already_attached"], 1, 1),
+            "approval-expiry": (["draft_ready", "approved", "connector_unavailable", "approval_expired",
+                                 "approved", "attached", "replayed"], 1, 1),
+            "approval-revocation": (["draft_ready", "approved", "approval_revoked", "approval_revoked",
+                                     "approved", "write_outcome_unknown", "approval_revoked",
+                                     "not_authorized", "replayed", "already_attached"], 1, 1),
             "conflict": (["draft_ready", "approved", "attached", "draft_ready", "approved", "idempotency_conflict"], 2, 1),
         }
         self.assertEqual(set(cases), set(SCENARIOS))

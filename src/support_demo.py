@@ -17,7 +17,7 @@ class Document:
 
 
 def run_demo(scenario: str) -> dict:
-    if scenario == "durable-retry":
+    if scenario in ("durable-retry", "approval-expiry", "approval-revocation"):
         with TemporaryDirectory() as directory:
             return _run_demo(scenario, Path(directory) / "support.sqlite")
     return _run_demo(scenario)
@@ -45,7 +45,13 @@ def _run_demo(scenario: str, db_path: Path | None = None) -> dict:
         return GroundedChain(retrieve=retrieve, generate=generate)
 
     tickets = [Ticket("tenant-a", "T1", "How do I reset my token?")]
-    workflow = SupportWorkflow(tickets, chain_for, db_path=db_path)
+    # Deterministic trusted clock for the synthetic approval lifecycle.
+    now = 10_000_000_000
+    def open_workflow():
+        return SupportWorkflow(tickets, chain_for, db_path=db_path,
+                               approval_ttl_seconds=5, clock_ns=lambda: now)
+
+    workflow = open_workflow()
     codes = []
     def record(outcome):
         codes.append(outcome.code)
@@ -79,10 +85,34 @@ def _run_demo(scenario: str, db_path: Path | None = None) -> dict:
                 assert workflow.write_count == 0
                 record(workflow.execute(requester, call, fail_after_commit=True))
                 # Reopen using a fresh instance and the original tool call, no re-query.
-                workflow = SupportWorkflow(tickets, chain_for, db_path=db_path)
+                workflow = open_workflow()
                 record(workflow.execute(readonly, call))
                 record(workflow.execute(requester, call))
                 record(workflow.execute(requester, {**call, "idempotency_key": "new-key"}))
+            elif scenario == "approval-expiry":
+                record(workflow.execute(requester, call, fail_before_write=True))
+                now += 5_000_000_000  # deadline is exclusive; no sleeping
+                workflow = open_workflow()
+                record(workflow.execute(requester, call))
+                assert workflow.write_count == 0
+                replacement = record(workflow.approve(approver, draft.draft_id))
+                fresh_call = {**call, "approval_id": replacement.approval_id}
+                record(workflow.execute(requester, fresh_call))
+                now += 5_000_000_000
+                record(workflow.execute(requester, fresh_call))
+            elif scenario == "approval-revocation":
+                record(workflow.revoke(approver, grant.approval_id))
+                workflow = open_workflow()
+                record(workflow.execute(requester, call))
+                assert workflow.write_count == 0
+                replacement = record(workflow.approve(approver, draft.draft_id))
+                fresh_call = {**call, "approval_id": replacement.approval_id}
+                record(workflow.execute(requester, fresh_call, fail_after_commit=True))
+                record(workflow.revoke(approver, replacement.approval_id))
+                workflow = open_workflow()
+                record(workflow.execute(readonly, fresh_call))
+                record(workflow.execute(requester, fresh_call))
+                record(workflow.execute(requester, {**fresh_call, "idempotency_key": "new-key"}))
             elif scenario == "conflict":
                 record(workflow.execute(requester, call))
                 second = record(workflow.prepare(requester, "T1"))
@@ -101,7 +131,7 @@ def _run_demo(scenario: str, db_path: Path | None = None) -> dict:
 
 SCENARIOS = ("approved-replay", "cross-tenant", "no-approval", "self-approval",
              "revoked-scope", "invalid-schema", "abstain", "provider-failure", "generation-failure",
-             "connector-retry", "conflict", "durable-retry")
+             "connector-retry", "conflict", "durable-retry", "approval-expiry", "approval-revocation")
 
 
 def main():
