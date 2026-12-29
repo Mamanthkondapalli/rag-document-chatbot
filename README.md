@@ -243,13 +243,15 @@ python -m src.support_demo no-approval
 python -m src.support_demo connector-retry
 python -m src.support_demo conflict
 python -m src.support_demo durable-retry
+python -m src.support_demo approval-expiry
+python -m src.support_demo approval-revocation
 python -m unittest discover -s tests -p "test_support*.py" -v
 ```
 
 A host-provided actor context scopes the ticket lookup before retrieval. The
 requester and a separate, same-tenant reviewer can inspect an immutable draft
 and its validated evidence; only the reviewer can issue a grant for that
-specific draft, recording reviewer identity in memory. A candidate
+specific draft, recording reviewer identity and an expiration deadline. A candidate
 `attach_draft` tool call has a strict Pydantic schema with no role, tenant, approver or free-form answer field. The write guard checks
 current requester read/write scopes, requester identity, tenant, ticket and
 approval binding before considering idempotency. A single lock protects the
@@ -303,6 +305,53 @@ and 62 replays from 64 calls. A held SQLite write lock returns
 `write_outcome_unknown`, never a false success; same-call retry works once the
 lock clears.
 
+### Time-bounded and revocable approval grants
+
+An approval is a separate, host-issued grant tied to the exact immutable draft
+and reviewer. It expires after 300 seconds by default. A trusted host may set
+`approval_ttl_seconds` to an integer from 1 to 86400 at workflow construction;
+each grant stores its issue time and deadline, so reopening with a longer TTL
+does not extend existing grants. The same reviewer with current read/approve
+scopes can call `revoke(reviewer, approval_id)`; revocation is durable in SQLite,
+idempotent and restricted to that grant, not the whole draft or ticket. An
+explicit new reviewer decision can issue a new grant for an unattached draft.
+There is no un-revoke operation. Revocation never cancels an existing attachment.
+
+Both backends serialize revocation and attachment. A new write is allowed only
+if the grant is not revoked and the trusted current epoch time (nanoseconds)
+is in the half-open interval `[issued_at_ns, expires_at_ns)` when checked under
+the write lock immediately before the mock insert. An unavailable clock or a
+time earlier than issuance returns `approval_unavailable`. A legacy SQLite
+grant without timestamps returns `approval_required` for a new write; reopening
+adds the revocations table without rewriting old records. The reviewer must
+issue a new bounded grant to proceed.
+
+After an unknown write result, retry **the exact same call/key first**. Current
+requester scopes, tenant, ticket, draft and grant identity are still required.
+If that exact receipt already committed, it remains recoverable even if the
+grant later expires or is revoked. If no receipt committed, expiry/revocation
+prevents the first write; only an explicit new approval can authorize it.
+A different fingerprint with the same key remains a conflict, and another key
+cannot attach an already attached draft. A storage failure during revocation
+returns `approval_outcome_unknown`; retry that reviewer action without assuming
+revocation committed. These boundaries concern a local SQLite transaction only.
+
+```bash
+python -m src.support_demo approval-expiry
+# draft_ready → approved → connector_unavailable → approval_expired
+# → approved → attached → replayed
+python -m src.support_demo approval-revocation
+# draft_ready → approved → approval_revoked → approval_revoked
+# → approved → write_outcome_unknown → approval_revoked → not_authorized
+# → replayed → already_attached
+```
+
+Each demo uses a deterministic injected clock and temporary synthetic SQLite
+database: one retrieval, zero attachments until a fresh approval, and one
+attachment at the end. Tests verify the exact expiry boundary in both stores,
+revocation authorization and persistence, serialized writes and revocations,
+legacy grants, and receipt recovery in a separate interpreter.
+
 **Limits:** This is a synthetic local tool contract,
 not an actual Salesforce/ServiceNow integration, production audit log,
 human-review interface, authentication provider, LLM tool-calling orchestration or production
@@ -311,12 +360,19 @@ authorization layer. Actor identity and scopes, approver decisions and
 but the adapter does not enforce tenant isolation on arbitrary returned
 documents. The citation contract validates verbatim quote presence, not
 semantic entailment. The flow rechecks requester scopes on every execution but
-does not support approval expiry/revocation, ticket revisions, distributed
+does not support ticket revisions, draft-wide invalidation, distributed
 atomicity, reconciliation of a remote vendor write or automatic retries.
+Expiry trusts the host wall clock (a rollback within the validity interval
+or skew across hosts may affect expiry); it is not a distributed clock or
+commit-time deadline guarantee. Only grant-time reviewer identity is recorded;
+the host must supply current scopes and is responsible for identity lifecycle.
+Do not run older workflow code against a lifecycle database because older
+versions do not enforce expiry/revocation.
 SQLite is an opt-in, trusted local file with plaintext sample draft answers
 and evidence, not a hardened database or an external connector. Storage errors
 during execution return an unknown outcome; setup, draft and approval storage
-errors surface to the caller. The local fault scenarios are deliberately
+errors surface to the caller (revocation storage errors are reported as
+unknown). The local fault scenarios are deliberately
 synthetic; no power-loss or external service recovery guarantee, production
 or customer-outcome metrics are claimed.
 
