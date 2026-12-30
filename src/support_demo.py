@@ -17,7 +17,7 @@ class Document:
 
 
 def run_demo(scenario: str) -> dict:
-    if scenario in ("durable-retry", "approval-expiry", "approval-revocation"):
+    if scenario in ("durable-retry", "approval-expiry", "approval-revocation", "ticket-revision", "ticket-revision-replay"):
         with TemporaryDirectory() as directory:
             return _run_demo(scenario, Path(directory) / "support.sqlite")
     return _run_demo(scenario)
@@ -33,7 +33,8 @@ def _run_demo(scenario: str, db_path: Path | None = None) -> dict:
 
     def chain_for(ticket):
         reads.append(ticket.ticket_id)
-        text = "Reset the sample token in the account settings."
+        text = ("Follow the revised synthetic reset procedure." if ticket.revision == 2
+                else "Reset the sample token in the account settings.")
         def retrieve(_question):
             if scenario == "provider-failure":
                 raise RuntimeError("synthetic provider failure")
@@ -44,7 +45,7 @@ def _run_demo(scenario: str, db_path: Path | None = None) -> dict:
             return json.dumps({"answer": text, "citations": [{"id": "S1", "quote": text}]})
         return GroundedChain(retrieve=retrieve, generate=generate)
 
-    tickets = [Ticket("tenant-a", "T1", "How do I reset my token?")]
+    tickets = [Ticket("tenant-a", "T1", "How do I reset my token?", revision=1)]
     # Deterministic trusted clock for the synthetic approval lifecycle.
     now = 10_000_000_000
     def open_workflow():
@@ -113,6 +114,29 @@ def _run_demo(scenario: str, db_path: Path | None = None) -> dict:
                 record(workflow.execute(readonly, fresh_call))
                 record(workflow.execute(requester, fresh_call))
                 record(workflow.execute(requester, {**fresh_call, "idempotency_key": "new-key"}))
+            elif scenario in ("ticket-revision", "ticket-revision-replay"):
+                lost = scenario == "ticket-revision-replay"
+                record(workflow.execute(requester, call, fail_before_write=not lost,
+                                        fail_after_commit=lost))
+                updated = Ticket("tenant-a", "T1", "How do I reset my token after an account change?",
+                                 revision=2)
+                record(workflow.advance_ticket(updated, expected_revision=1))
+                tickets[0] = updated
+                workflow = open_workflow()
+                if lost:
+                    record(workflow.execute(readonly, call))
+                    record(workflow.execute(requester, call))
+                    record(workflow.execute(requester, {**call, "idempotency_key": "new-key"}))
+                else:
+                    record(workflow.execute(requester, call))
+                    record(workflow.approve(approver, draft.draft_id))
+                    assert workflow.write_count == 0
+                    fresh = record(workflow.prepare(requester, "T1"))
+                    assert workflow.review_draft(approver, fresh.draft_id).ticket_revision == 2
+                    fresh_grant = record(workflow.approve(approver, fresh.draft_id))
+                    fresh_call = {**call, "draft_id": fresh.draft_id, "approval_id": fresh_grant.approval_id}
+                    record(workflow.execute(requester, fresh_call))
+                    record(workflow.execute(requester, fresh_call))
             elif scenario == "conflict":
                 record(workflow.execute(requester, call))
                 second = record(workflow.prepare(requester, "T1"))
@@ -131,7 +155,8 @@ def _run_demo(scenario: str, db_path: Path | None = None) -> dict:
 
 SCENARIOS = ("approved-replay", "cross-tenant", "no-approval", "self-approval",
              "revoked-scope", "invalid-schema", "abstain", "provider-failure", "generation-failure",
-             "connector-retry", "conflict", "durable-retry", "approval-expiry", "approval-revocation")
+             "connector-retry", "conflict", "durable-retry", "approval-expiry", "approval-revocation",
+             "ticket-revision", "ticket-revision-replay")
 
 
 def main():

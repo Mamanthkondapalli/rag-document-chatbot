@@ -4,6 +4,7 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 from time import time_ns
@@ -41,6 +42,19 @@ class Ticket:
     tenant: str
     ticket_id: str
     question: str
+    # Trusted host version, strictly monotonic for this tenant/ticket.
+    revision: int | None = None
+
+
+def _stamp(ticket: Ticket) -> tuple[int, str] | None:
+    """The host's version plus a fingerprint guards against accidental reuse."""
+    if (type(ticket.revision) is not int or not 1 <= ticket.revision <= 2**63 - 1
+            or not isinstance(ticket.question, str) or not ticket.question.strip()):
+        return None
+    try:
+        return ticket.revision, sha256(ticket.question.encode("utf-8")).hexdigest()
+    except UnicodeEncodeError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -58,6 +72,9 @@ class Draft:
     ticket_id: str
     answer: str
     citations: tuple[Evidence, ...]
+    # Older persisted drafts lack this proof; never infer it from today's ticket.
+    ticket_revision: int | None = None
+    ticket_fingerprint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -80,6 +97,7 @@ class Outcome:
 
 class _MemoryStore:
     def __init__(self):
+        self._ticket_versions = {}
         self._drafts = {}
         self._approvals = {}
         self._revoked = set()
@@ -91,6 +109,15 @@ class _MemoryStore:
     def transaction(self):
         with self._lock:
             yield self
+
+    def get_ticket_stamp(self, tenant, ticket_id):
+        return self._ticket_versions.get((tenant, ticket_id))
+
+    def initialize_ticket_stamp(self, tenant, ticket_id, stamp):
+        self._ticket_versions.setdefault((tenant, ticket_id), stamp)
+
+    def set_ticket_stamp(self, tenant, ticket_id, stamp):
+        self._ticket_versions[(tenant, ticket_id)] = stamp
 
     def get_draft(self, id):
         return self._drafts.get(id)
@@ -129,6 +156,19 @@ class _SQLiteTransaction:
 
     def __init__(self, connection):
         self.db = connection
+
+    def get_ticket_stamp(self, tenant, ticket_id):
+        return self.db.execute(
+            "SELECT revision,fingerprint FROM ticket_versions WHERE tenant=? AND ticket_id=?",
+            (tenant, ticket_id)).fetchone()
+
+    def initialize_ticket_stamp(self, tenant, ticket_id, stamp):
+        self.db.execute("INSERT OR IGNORE INTO ticket_versions VALUES (?,?,?,?)",
+                        (tenant, ticket_id, *stamp))
+
+    def set_ticket_stamp(self, tenant, ticket_id, stamp):
+        self.db.execute("UPDATE ticket_versions SET revision=?, fingerprint=? WHERE tenant=? AND ticket_id=?",
+                        (*stamp, tenant, ticket_id))
 
     def get_draft(self, id):
         row = self.db.execute("SELECT payload FROM drafts WHERE id=?", (id,)).fetchone()
@@ -175,6 +215,9 @@ class _SQLiteStore:
         if str(self.path) == ":memory:":
             raise ValueError("Use a filesystem database for durable simulation")
         with self.transaction() as store:
+            store.db.execute("""CREATE TABLE IF NOT EXISTS ticket_versions (
+                tenant TEXT NOT NULL, ticket_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                fingerprint TEXT NOT NULL, PRIMARY KEY(tenant,ticket_id))""")
             store.db.execute("CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL)")
             store.db.execute("CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL)")
             store.db.execute("""CREATE TABLE IF NOT EXISTS revocations (
@@ -220,8 +263,64 @@ class SupportWorkflow:
         self._approval_ttl_ns = approval_ttl_seconds * 1_000_000_000
         self._clock_ns = clock_ns
         self._tickets = {(t.tenant, t.ticket_id): t for t in tickets}
+        if len(self._tickets) != len(tickets):
+            raise ValueError("Duplicate tenant/ticket in trusted catalog")
         self._chain_for = chain_for
         self._store = _MemoryStore() if db_path is None else _SQLiteStore(db_path)
+        with self._store.transaction() as store:
+            for ticket in tickets:
+                stamp = _stamp(ticket)
+                if stamp is not None:
+                    # A stale/restarted worker must never roll back current state.
+                    store.initialize_ticket_stamp(ticket.tenant, ticket.ticket_id, stamp)
+
+    def advance_ticket(self, ticket: Ticket, *, expected_revision: int) -> Outcome:
+        """Trusted host transition, not a tool endpoint or a remote CRM update.
+
+        Compare-and-set and attachment share the same local transaction. A
+        repeated identical target state is safe; a different or older state
+        cannot overwrite it. Other workers must refresh their trusted ticket snapshot.
+        """
+        key = (ticket.tenant, ticket.ticket_id)
+        if key not in self._tickets:
+            return Outcome("not_authorized")
+        stamp = _stamp(ticket)
+        if (stamp is None or type(expected_revision) is not int
+                or not 1 <= expected_revision < stamp[0]):
+            return Outcome("ticket_revision_unavailable")
+        try:
+            with self._store.transaction() as store:
+                current = store.get_ticket_stamp(*key)
+                if current != stamp:
+                    if current is None:
+                        return Outcome("ticket_revision_unavailable")
+                    if current[0] != expected_revision:
+                        return Outcome("ticket_revision_changed")
+                    store.set_ticket_stamp(*key, stamp)
+        except sqlite3.Error:
+            return Outcome("ticket_revision_outcome_unknown")
+        # Do not update the local question until the durable transition commits.
+        # A stale local snapshot can only cause a safe refusal, not authorize a write.
+        self._tickets[key] = ticket
+        return Outcome("ticket_revision_updated")
+
+    def _revision_status(self, store, draft: Draft) -> str | None:
+        if (type(draft.ticket_revision) is not int or draft.ticket_revision < 1
+                or not isinstance(draft.ticket_fingerprint, str)
+                or len(draft.ticket_fingerprint) != 64):
+            return "ticket_revision_unavailable"
+        current = store.get_ticket_stamp(draft.tenant, draft.ticket_id)
+        if current is None:
+            return "ticket_revision_unavailable"
+        if current != (draft.ticket_revision, draft.ticket_fingerprint):
+            return "ticket_revision_changed"
+        ticket = self._tickets.get((draft.tenant, draft.ticket_id))
+        local = None if ticket is None else _stamp(ticket)
+        if local is None:
+            return "ticket_revision_unavailable"
+        if local != current:
+            return "ticket_revision_changed"
+        return None
 
     @property
     def write_count(self) -> int:
@@ -235,6 +334,12 @@ class SupportWorkflow:
         ticket = self._tickets.get((actor.tenant, ticket_id))
         if ticket is None:
             return Outcome("not_authorized")
+        stamp = _stamp(ticket)
+        if stamp is None:
+            return Outcome("ticket_revision_unavailable")
+        with self._store.transaction() as store:
+            if store.get_ticket_stamp(ticket.tenant, ticket.ticket_id) != stamp:
+                return Outcome("ticket_revision_changed")
         try:
             result = query(self._chain_for(ticket), ticket.question)
         except Exception:
@@ -242,8 +347,11 @@ class SupportWorkflow:
         if result["abstained"]:
             return Outcome("grounding_abstained")
         draft = Draft(uuid4().hex, actor.tenant, actor.actor_id, ticket_id, result["answer"],
-                      tuple(Evidence(**citation) for citation in result["citations"]))
+                      tuple(Evidence(**citation) for citation in result["citations"]), *stamp)
         with self._store.transaction() as store:
+            revision_status = self._revision_status(store, draft)
+            if revision_status is not None:
+                return Outcome(revision_status)
             store.put_draft(draft)
         return Outcome("draft_ready", draft_id=draft.draft_id)
 
@@ -275,6 +383,9 @@ class SupportWorkflow:
             if (draft is None or draft.tenant != approver.tenant or draft.actor_id == approver.actor_id or
                     (approver.tenant, draft.ticket_id) not in self._tickets):
                 return Outcome("not_authorized")
+            revision_status = self._revision_status(store, draft)
+            if revision_status is not None:
+                return Outcome(revision_status)
             now = self._now()
             if now is None:
                 return Outcome("approval_unavailable")
@@ -308,8 +419,9 @@ class SupportWorkflow:
                 fail_before_commit: bool = False, fail_after_commit: bool = False) -> Outcome:
         """Recheck scope and grant binding before every write or replay.
 
-        Grant expiry/revocation is checked inside the transaction before a
-        first attachment; it does not hide an exact committed receipt.
+        Ticket revision and grant expiry/revocation are checked inside the
+        transaction before a first attachment; they do not hide an exact
+        committed receipt.
 
         Trusted fault flags simulate a failure before write, rollback after insert,
         or loss of the acknowledgement after commit. The last two require SQLite.
@@ -343,8 +455,11 @@ class SupportWorkflow:
                     return Outcome("replayed" if previous == fingerprint else "idempotency_conflict")
                 if store.is_attached(draft.draft_id):
                     return Outcome("already_attached")
-                # Receipt reconciliation is read-only. Expiry/revocation prevents
-                # first writes, not discovery of an already committed receipt.
+                # Receipt reconciliation is read-only. Revision and grant lifecycle
+                # prevent first writes, not discovery of an already committed receipt.
+                revision_status = self._revision_status(store, draft)
+                if revision_status is not None:
+                    return Outcome(revision_status)
                 if store.is_revoked(call.approval_id):
                     return Outcome("approval_revoked")
                 if (type(approval.issued_at_ns) is not int or type(approval.expires_at_ns) is not int or
