@@ -183,7 +183,7 @@ class ApprovalLifecycleTests(unittest.TestCase):
 import json, sys
 from src.support_workflow import Actor, SupportWorkflow, Ticket
 data = json.load(sys.stdin)
-flow = SupportWorkflow([Ticket("a", "T1", "reset A")], lambda _: None, db_path=data["path"],
+flow = SupportWorkflow([Ticket("a", "T1", "reset A", revision=1)], lambda _: None, db_path=data["path"],
                        clock_ns=lambda: 105_000_000_000)
 actor = Actor("a", "requester", frozenset({"support:read", "support:write"}))
 print(json.dumps({"codes": [flow.execute(actor, call).code for call in data["calls"]],
