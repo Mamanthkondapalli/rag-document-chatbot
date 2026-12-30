@@ -30,7 +30,7 @@ class SupportWorkflowTests(unittest.TestCase):
                 return json.dumps({"answer": "Reset your sample token.", "citations": [
                     {"id": "S1", "quote": "Reset your sample token."}]})
             return GroundedChain(retrieve=retrieve, generate=generate)
-        self.flow = SupportWorkflow([Ticket("a", "T1", "reset A"), Ticket("b", "T1", "reset B")], chain_for)
+        self.flow = SupportWorkflow([Ticket("a", "T1", "reset A", revision=1), Ticket("b", "T1", "reset B", revision=1)], chain_for)
 
     def make_call(self, key="idem"):
         proposal = self.flow.prepare(ACTOR, "T1")
@@ -68,7 +68,7 @@ class SupportWorkflowTests(unittest.TestCase):
 
     def test_schema_rejects_spoofed_and_coerced_fields(self):
         call = self.make_call()
-        for bad in (None, [], {**call, "tenant": "a"}, {**call, "approved": True},
+        for bad in (None, [], {**call, "tenant": "a"}, {**call, "approved": True}, {**call, "ticket_revision": 2},
                     {**call, "tool": "delete_ticket"}, {**call, "ticket_id": 1},
                     {**call, "idempotency_key": ""}, {**call, "idempotency_key": "a"*65},
                     {**call, "ticket_id": "T1\n"}):
@@ -120,7 +120,7 @@ class SupportWorkflowTests(unittest.TestCase):
             return GroundedChain(
                 retrieve=lambda _: [Document("Real passage.", {"source": "policy"})],
                 generate=lambda _: json.dumps({"answer":"Fake", "citations":[{"id":"S1","quote":"Fake"}]}))
-        flow = SupportWorkflow([Ticket("a", "T1", "reset")], chain)
+        flow = SupportWorkflow([Ticket("a", "T1", "reset", revision=1)], chain)
         self.assertEqual(flow.prepare(ACTOR, "T1").code, "grounding_abstained")
         self.assertEqual(flow.approve(APPROVER, "missing").code, "not_authorized")
         self.assertEqual(flow.write_count, 0)
@@ -143,6 +143,12 @@ class SupportWorkflowTests(unittest.TestCase):
             "approval-revocation": (["draft_ready", "approved", "approval_revoked", "approval_revoked",
                                      "approved", "write_outcome_unknown", "approval_revoked",
                                      "not_authorized", "replayed", "already_attached"], 1, 1),
+            "ticket-revision": (["draft_ready", "approved", "connector_unavailable", "ticket_revision_updated",
+                                 "ticket_revision_changed", "ticket_revision_changed", "draft_ready", "approved",
+                                 "attached", "replayed"], 2, 1),
+            "ticket-revision-replay": (["draft_ready", "approved", "write_outcome_unknown",
+                                        "ticket_revision_updated", "not_authorized", "replayed",
+                                        "already_attached"], 1, 1),
             "conflict": (["draft_ready", "approved", "attached", "draft_ready", "approved", "idempotency_conflict"], 2, 1),
         }
         self.assertEqual(set(cases), set(SCENARIOS))

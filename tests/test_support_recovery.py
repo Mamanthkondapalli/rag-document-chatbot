@@ -17,7 +17,7 @@ ACTOR = Actor("a", "requester", frozenset({"support:read", "support:write"}))
 APPROVER = Actor("a", "reviewer", frozenset({"support:read", "support:approve"}))
 OTHER = Actor("b", "requester", ACTOR.scopes)
 READONLY = Actor("a", "requester", frozenset({"support:read"}))
-TICKETS = [Ticket("a", "T1", "reset A"), Ticket("b", "T1", "reset B")]
+TICKETS = [Ticket("a", "T1", "reset A", revision=1), Ticket("b", "T1", "reset B", revision=1)]
 
 
 def chain_for(_ticket):
@@ -67,7 +67,7 @@ from src.support_workflow import Actor, SupportWorkflow, Ticket
 def no_query(_ticket):
     raise AssertionError("replayed call must not retrieve")
 data = json.load(sys.stdin)
-flow = SupportWorkflow([Ticket("a", "T1", "reset A")], no_query, db_path=data["path"])
+flow = SupportWorkflow([Ticket("a", "T1", "reset A", revision=1)], no_query, db_path=data["path"])
 actor = Actor("a", "requester", frozenset({"support:read", "support:write"}))
 print(json.dumps({"code": flow.execute(actor, data["call"]).code, "writes": flow.write_count}))
 """
@@ -150,7 +150,7 @@ print(json.dumps({"code": flow.execute(actor, data["call"]).code, "writes": flow
 import json, os, sys
 from src.support_workflow import Actor, SupportWorkflow, Ticket, _SQLiteTransaction
 data = json.load(sys.stdin)
-flow = SupportWorkflow([Ticket("a", "T1", "reset A")], lambda _: None, db_path=data["path"])
+flow = SupportWorkflow([Ticket("a", "T1", "reset A", revision=1)], lambda _: None, db_path=data["path"])
 actor = Actor("a", "requester", frozenset({"support:read", "support:write"}))
 original = _SQLiteTransaction.record_attachment
 def crash_after_insert(self, key, fingerprint):

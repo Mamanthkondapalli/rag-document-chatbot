@@ -245,6 +245,8 @@ python -m src.support_demo conflict
 python -m src.support_demo durable-retry
 python -m src.support_demo approval-expiry
 python -m src.support_demo approval-revocation
+python -m src.support_demo ticket-revision
+python -m src.support_demo ticket-revision-replay
 python -m unittest discover -s tests -p "test_support*.py" -v
 ```
 
@@ -314,7 +316,8 @@ each grant stores its issue time and deadline, so reopening with a longer TTL
 does not extend existing grants. The same reviewer with current read/approve
 scopes can call `revoke(reviewer, approval_id)`; revocation is durable in SQLite,
 idempotent and restricted to that grant, not the whole draft or ticket. An
-explicit new reviewer decision can issue a new grant for an unattached draft.
+explicit new reviewer decision can issue a new grant for an unattached draft
+whose ticket revision is still current.
 There is no un-revoke operation. Revocation never cancels an existing attachment.
 
 Both backends serialize revocation and attachment. A new write is allowed only
@@ -324,7 +327,7 @@ the write lock immediately before the mock insert. An unavailable clock or a
 time earlier than issuance returns `approval_unavailable`. A legacy SQLite
 grant without timestamps returns `approval_required` for a new write; reopening
 adds the revocations table without rewriting old records. The reviewer must
-issue a new bounded grant to proceed.
+issue a new bounded grant on a current revision-bound draft to proceed.
 
 After an unknown write result, retry **the exact same call/key first**. Current
 requester scopes, tenant, ticket, draft and grant identity are still required.
@@ -352,6 +355,60 @@ attachment at the end. Tests verify the exact expiry boundary in both stores,
 revocation authorization and persistence, serialized writes and revocations,
 legacy grants, and receipt recovery in a separate interpreter.
 
+### Ticket-revision guard for reviewed answers
+
+The trusted host supplies a positive, monotonic integer `Ticket.revision`
+for each (tenant, ticket). A draft captures that revision and a SHA-256
+fingerprint of the exact question before retrieval. The workflow checks both
+against a local version registry before retrieval, again before saving the
+result, when issuing the grant, and immediately before the first attachment.
+Missing/invalid revision metadata fails closed; a changed question with a
+reused revision cannot pass the fingerprint check. The tool schema cannot
+supply or override a ticket revision. An old draft remains inspectable by its
+authorized requester/reviewer, but a new approval cannot make it current.
+
+The trusted host (not the model) advances the local registry with
+`advance_ticket(Ticket(tenant, ticket_id, new_question, revision=2),
+expected_revision=1)`. Both memory and SQLite serialize the compare-and-set
+with the mock attachment. A newer revision must be greater than the expected
+one; an exact already-current target can be retried, but a stale expected
+revision or conflicting target cannot overwrite it. SQLite persists the
+registry across restarts. The first valid trusted catalog snapshot initializes
+a missing entry; the host must supply its current value when initializing or
+migrating. Reopening with old data cannot roll it back, and a
+worker must refresh its supplied catalog to the current snapshot before new
+drafts or writes. A storage error while advancing returns
+`ticket_revision_outcome_unknown`; retry the exact host transition. The
+registry stores revision/fingerprint, not another copy of the question.
+It is not an anonymization mechanism: fingerprints may be guessable, and
+the SQLite database remains trusted plaintext sample storage.
+
+```bash
+python -m src.support_demo ticket-revision
+# draft_ready → approved → connector_unavailable → ticket_revision_updated
+# → ticket_revision_changed → ticket_revision_changed → draft_ready
+# → approved → attached → replayed
+python -m src.support_demo ticket-revision-replay
+# draft_ready → approved → write_outcome_unknown → ticket_revision_updated
+# → not_authorized → replayed → already_attached
+```
+
+The first synthetic run changes the ticket after a pre-write failure: the
+original approved call and a new approval on its old draft are blocked, with
+zero writes; fresh retrieval and review produce one attachment (two retrieval
+calls total). The second changes the ticket after a commit with a lost
+acknowledgement: the exact authorized call still reconciles its historical
+receipt, even though the old revision cannot authorize a first write
+(one retrieval, one attachment). Both reopen the temporary SQLite file.
+
+On upgrade SQLite creates the version table without rewriting old drafts.
+Legacy drafts without revision metadata return `ticket_revision_unavailable`
+for new approval/attachment; prepare and review a new draft. Exact committed
+legacy receipts remain recoverable under the existing scope/binding checks.
+Tests cover changes during retrieval, before/after approval, stale worker
+reopen, cross-tenant independence, malformed revisions, rollback/lost response
+in separate interpreters, lock ordering, and legacy records.
+
 **Limits:** This is a synthetic local tool contract,
 not an actual Salesforce/ServiceNow integration, production audit log,
 human-review interface, authentication provider, LLM tool-calling orchestration or production
@@ -360,19 +417,23 @@ authorization layer. Actor identity and scopes, approver decisions and
 but the adapter does not enforce tenant isolation on arbitrary returned
 documents. The citation contract validates verbatim quote presence, not
 semantic entailment. The flow rechecks requester scopes on every execution but
-does not support ticket revisions, draft-wide invalidation, distributed
-atomicity, reconciliation of a remote vendor write or automatic retries.
+does not support remote ticket version discovery, draft-wide invalidation
+beyond a local revision change, distributed atomicity, reconciliation of a
+remote vendor write or automatic retries. The host must accurately supply
+and advance the current version; an unsynchronized external edit or changed
+knowledge-base content is unknown.
+The compare-and-set is local, not an atomic conditional write to a CRM.
 Expiry trusts the host wall clock (a rollback within the validity interval
 or skew across hosts may affect expiry); it is not a distributed clock or
 commit-time deadline guarantee. Only grant-time reviewer identity is recorded;
 the host must supply current scopes and is responsible for identity lifecycle.
 Do not run older workflow code against a lifecycle database because older
-versions do not enforce expiry/revocation.
+versions do not enforce expiry/revocation or ticket revisions.
 SQLite is an opt-in, trusted local file with plaintext sample draft answers
 and evidence, not a hardened database or an external connector. Storage errors
 during execution return an unknown outcome; setup, draft and approval storage
-errors surface to the caller (revocation storage errors are reported as
-unknown). The local fault scenarios are deliberately
+errors surface to the caller (revocation and ticket-advance storage errors
+are reported as unknown). The local fault scenarios are deliberately
 synthetic; no power-loss or external service recovery guarantee, production
 or customer-outcome metrics are claimed.
 
