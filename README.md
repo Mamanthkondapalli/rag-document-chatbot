@@ -247,6 +247,8 @@ python -m src.support_demo approval-expiry
 python -m src.support_demo approval-revocation
 python -m src.support_demo ticket-revision
 python -m src.support_demo ticket-revision-replay
+python -m src.support_demo read-retry-recovered
+python -m src.support_demo read-retry-exhausted
 python -m unittest discover -s tests -p "test_support*.py" -v
 ```
 
@@ -276,6 +278,47 @@ The tests also exercise 64 concurrent identical calls (one in-memory attach,
 63 replays), invalid citations, cross-tenant reviewer/write access, immutable
 evidence and scope rechecking on replay. The existing chatbot API/CLI and
 release export are unchanged; the demo is a separate CLI.
+
+### Bounded read-only retry budget
+
+The support workflow defaults to one retrieval attempt, as before. A trusted
+host can opt into a maximum of two or three attempts by passing
+`max_read_attempts=2` or `3` at construction. The read-only adapter must
+explicitly raise `TransientReadError` to classify a failure as retryable;
+timeouts, permission errors and other unclassified exceptions are not retried
+automatically. Only retrieval is retried: the chain factory, generation,
+citation validation, approval, attachment and receipt reconciliation are
+outside the retry loop. The entire read is collected before handing it to
+the grounded query, so a partially consumed failing iterator cannot provide
+evidence to generation.
+
+The trusted actor's read scope (an immutable identity snapshot) and the
+ticket's local and persisted revision/fingerprint are checked before each
+attempt and after a success or explicitly transient failure. A changed ticket
+stops the work even if the last attempt failed, and the existing transactional
+check still prevents storing a draft if the ticket changes during generation.
+Checks are local; they do not prove remote permissions or snapshot isolation.
+A failed read never grants approval or creates an attachment. All retries are
+immediate and bounded in this synthetic demonstration; an actual provider
+adapter must separately implement request deadlines, rate-limit/backoff policy
+and trusted error classification. No automatic write retry is introduced.
+
+| Synthetic scenario | Support outcomes | Read attempts | Generation calls | Mock writes |
+|---|---|---:|---:|---:|
+| `read-retry-recovered` | draft_ready, approved, attached | 2 | 1 | 1 |
+| `read-retry-exhausted` | read_retry_exhausted | 3 | 0 | 0 |
+| `read-retry-terminal` | query_unavailable | 1 | 0 | 0 |
+| `read-retry-stale` | ticket_revision_changed | 1 | 0 | 0 |
+| `read-retry-generation` | query_unavailable | 2 | 1 | 0 |
+
+Opt-in preparation outcomes carry only the bounded `read_attempts` count
+alongside the usual outcome code and (on success) draft ID; the new demo
+scenarios print just codes, counts and the synthetic fixture label. Existing
+demo output fields are unchanged. No error message, raw provider payload,
+ticket ID or question is emitted in those summaries. Regression tests cover
+discarding partial iterators, blocking stale retries (including the last
+attempt), an exhausted read budget, unclassified failures, failed generation,
+and exact authorized write reconciliation without retrieving again.
 
 ### Local durable mock and lost acknowledgement
 
@@ -419,7 +462,8 @@ documents. The citation contract validates verbatim quote presence, not
 semantic entailment. The flow rechecks requester scopes on every execution but
 does not support remote ticket version discovery, draft-wide invalidation
 beyond a local revision change, distributed atomicity, reconciliation of a
-remote vendor write or automatic retries. The host must accurately supply
+remote vendor write. Automatic retries are limited to the opt-in typed
+read-only adapter path above, never generation or writes. The host must accurately supply
 and advance the current version; an unsynchronized external edit or changed
 knowledge-base content is unknown.
 The compare-and-set is local, not an atomic conditional write to a CRM.
