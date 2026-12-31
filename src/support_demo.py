@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .retriever import GroundedChain
-from .support_workflow import Actor, SupportWorkflow, Ticket
+from .support_workflow import Actor, SupportWorkflow, Ticket, TransientReadError
 
 
 @dataclass
@@ -30,16 +30,29 @@ def _run_demo(scenario: str, db_path: Path | None = None) -> dict:
     readonly = Actor("tenant-a", "agent", frozenset({"support:read"}))
     self_approver = Actor("tenant-a", "agent", requester.scopes | {"support:approve"})
     reads = []
+    generations = []
 
     def chain_for(ticket):
-        reads.append(ticket.ticket_id)
         text = ("Follow the revised synthetic reset procedure." if ticket.revision == 2
                 else "Reset the sample token in the account settings.")
         def retrieve(_question):
+            reads.append(ticket.ticket_id)
+            if scenario == "read-retry-stale" and len(reads) == 1:
+                updated = Ticket(ticket.tenant, ticket.ticket_id, "Revised synthetic request", revision=2)
+                assert workflow.advance_ticket(updated, expected_revision=1).code == "ticket_revision_updated"
+                raise TransientReadError("synthetic raw connector payload")
+            if scenario == "read-retry-exhausted" or (
+                    scenario in ("read-retry-recovered", "read-retry-generation") and len(reads) == 1):
+                raise TransientReadError("synthetic raw connector payload")
+            if scenario == "read-retry-terminal":
+                raise PermissionError("synthetic raw connector payload")
             if scenario == "provider-failure":
                 raise RuntimeError("synthetic provider failure")
             return [] if scenario == "abstain" else [Document(text, {"source": "synthetic-policy"})]
         def generate(_messages):
+            generations.append(1)
+            if scenario == "read-retry-generation":
+                raise TransientReadError("synthetic generation error")
             if scenario == "generation-failure":
                 raise RuntimeError("synthetic generation failure")
             return json.dumps({"answer": text, "citations": [{"id": "S1", "quote": text}]})
@@ -50,7 +63,8 @@ def _run_demo(scenario: str, db_path: Path | None = None) -> dict:
     now = 10_000_000_000
     def open_workflow():
         return SupportWorkflow(tickets, chain_for, db_path=db_path,
-                               approval_ttl_seconds=5, clock_ns=lambda: now)
+                               approval_ttl_seconds=5, clock_ns=lambda: now,
+                               max_read_attempts=3 if scenario in READ_RETRY_SCENARIOS else 1)
 
     workflow = open_workflow()
     codes = []
@@ -149,14 +163,20 @@ def _run_demo(scenario: str, db_path: Path | None = None) -> dict:
                     record(workflow.execute(requester, call))
                     record(workflow.execute(requester, {**call, "idempotency_key": "key-2"}))
 
-    return {"scenario": scenario, "outcomes": codes, "retrieval_calls": len(reads),
-            "writes": workflow.write_count, "fixture": "synthetic"}
+    summary = {"scenario": scenario, "outcomes": codes, "retrieval_calls": len(reads),
+               "writes": workflow.write_count, "fixture": "synthetic"}
+    if scenario in READ_RETRY_SCENARIOS:
+        summary.update(read_attempts=draft.read_attempts, generation_calls=len(generations))
+    return summary
 
+
+READ_RETRY_SCENARIOS = ("read-retry-recovered", "read-retry-exhausted", "read-retry-terminal",
+                        "read-retry-stale", "read-retry-generation")
 
 SCENARIOS = ("approved-replay", "cross-tenant", "no-approval", "self-approval",
              "revoked-scope", "invalid-schema", "abstain", "provider-failure", "generation-failure",
              "connector-retry", "conflict", "durable-retry", "approval-expiry", "approval-revocation",
-             "ticket-revision", "ticket-revision-replay")
+             "ticket-revision", "ticket-revision-replay") + READ_RETRY_SCENARIOS
 
 
 def main():

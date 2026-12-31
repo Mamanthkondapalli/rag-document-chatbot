@@ -93,6 +93,20 @@ class Outcome:
     code: str
     draft_id: str | None = None
     approval_id: str | None = None
+    # Only populated for prepare() with the opt-in read-retry policy.
+    read_attempts: int | None = None
+
+
+class TransientReadError(Exception):
+    """A trusted read-only adapter explicitly classifies a retryable failure.
+
+    Do not use for permission failures, arbitrary exceptions, generation, or
+    uncertain writes. The workflow never exposes this exception's message.
+    """
+
+
+class _ReadStopped(Exception):
+    pass
 
 
 class _MemoryStore:
@@ -257,7 +271,11 @@ class SupportWorkflow:
 
     def __init__(self, tickets: list[Ticket], chain_for: Callable[[Ticket], GroundedChain],
                  *, db_path: str | Path | None = None,
-                 approval_ttl_seconds: int = 300, clock_ns: Callable[[], int] = time_ns):
+                 approval_ttl_seconds: int = 300, clock_ns: Callable[[], int] = time_ns,
+                 max_read_attempts: int = 1):
+        if type(max_read_attempts) is not int or not 1 <= max_read_attempts <= 3:
+            raise ValueError("Read attempts must be an integer from 1 to 3")
+        self._max_read_attempts = max_read_attempts
         if type(approval_ttl_seconds) is not int or not 1 <= approval_ttl_seconds <= 86400:
             raise ValueError("Approval TTL must be an integer from 1 to 86400 seconds")
         self._approval_ttl_ns = approval_ttl_seconds * 1_000_000_000
@@ -328,32 +346,81 @@ class SupportWorkflow:
             return store.count()
 
     def prepare(self, actor: Actor, ticket_id: str) -> Outcome:
+        attempts = 0
+        retry_enabled = self._max_read_attempts > 1
+        def outcome(code, *, draft_id=None):
+            return Outcome(code, draft_id=draft_id,
+                           read_attempts=attempts if retry_enabled else None)
+
         if "support:read" not in actor.scopes:
-            return Outcome("not_authorized")
+            return outcome("not_authorized")
         # Tenant comes from trusted context. No lookup of another tenant's ticket.
         ticket = self._tickets.get((actor.tenant, ticket_id))
         if ticket is None:
-            return Outcome("not_authorized")
+            return outcome("not_authorized")
         stamp = _stamp(ticket)
         if stamp is None:
-            return Outcome("ticket_revision_unavailable")
+            return outcome("ticket_revision_unavailable")
         with self._store.transaction() as store:
             if store.get_ticket_stamp(ticket.tenant, ticket.ticket_id) != stamp:
-                return Outcome("ticket_revision_changed")
+                return outcome("ticket_revision_changed")
+
+        stop_code = "query_unavailable"
+
+        def check_read_context():
+            nonlocal stop_code
+            # The actor is a trusted immutable snapshot, not a live identity
+            # service. Recheck its scope and the current local ticket version;
+            # do not hold a storage lock across a provider call.
+            if "support:read" not in actor.scopes:
+                stop_code = "not_authorized"
+                raise _ReadStopped()
+            local = self._tickets.get((actor.tenant, ticket_id))
+            with self._store.transaction() as store:
+                if (local is None or _stamp(local) != stamp or
+                        store.get_ticket_stamp(ticket.tenant, ticket.ticket_id) != stamp):
+                    stop_code = "ticket_revision_changed"
+                    raise _ReadStopped()
+
+        def retrieve(question):
+            nonlocal attempts, stop_code
+            while attempts < self._max_read_attempts:
+                check_read_context()
+                attempts += 1
+                try:
+                    # Consume the complete read before returning evidence.
+                    # A failed iterator cannot leave partial hits in the query.
+                    docs = list(chain.retrieve(question))
+                except TransientReadError:
+                    # Revision denial wins even when the final attempt failed.
+                    check_read_context()
+                    if attempts == self._max_read_attempts:
+                        stop_code = "read_retry_exhausted"
+                        raise _ReadStopped() from None
+                    continue
+                check_read_context()
+                return docs
+
         try:
-            result = query(self._chain_for(ticket), ticket.question)
+            chain = self._chain_for(ticket)
+            # Retry only the read adapter, not construction, generation,
+            # validation, approval, or any write/reconciliation path.
+            guarded = GroundedChain(retrieve=retrieve, generate=chain.generate) if retry_enabled else chain
+            result = query(guarded, ticket.question)
+        except _ReadStopped:
+            return outcome(stop_code)
         except Exception:
-            return Outcome("query_unavailable")
+            return outcome("query_unavailable")
         if result["abstained"]:
-            return Outcome("grounding_abstained")
+            return outcome("grounding_abstained")
         draft = Draft(uuid4().hex, actor.tenant, actor.actor_id, ticket_id, result["answer"],
                       tuple(Evidence(**citation) for citation in result["citations"]), *stamp)
         with self._store.transaction() as store:
             revision_status = self._revision_status(store, draft)
             if revision_status is not None:
-                return Outcome(revision_status)
+                return outcome(revision_status)
             store.put_draft(draft)
-        return Outcome("draft_ready", draft_id=draft.draft_id)
+        return outcome("draft_ready", draft_id=draft.draft_id)
 
     def review_draft(self, actor: Actor, draft_id: str) -> Draft | None:
         """Show the immutable answer and evidence to its requester or scoped reviewer."""
