@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
 
 from src.retriever import GroundedChain
-from src.support_demo import Document, SCENARIOS, run_demo
+from src.support_demo import Document, SCENARIOS, READ_RETRY_SCENARIOS, run_demo
 from src.support_workflow import Actor, SupportWorkflow, Ticket
 
 
@@ -151,7 +151,7 @@ class SupportWorkflowTests(unittest.TestCase):
                                         "already_attached"], 1, 1),
             "conflict": (["draft_ready", "approved", "attached", "draft_ready", "approved", "idempotency_conflict"], 2, 1),
         }
-        self.assertEqual(set(cases), set(SCENARIOS))
+        self.assertEqual(set(cases), set(SCENARIOS) - set(READ_RETRY_SCENARIOS))
         for scenario, (codes, reads, writes) in cases.items():
             with self.subTest(scenario=scenario):
                 result = subprocess.run([sys.executable, "-m", "src.support_demo", scenario],
