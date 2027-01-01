@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,14 +17,14 @@ class Document:
     metadata: dict
 
 
-def run_demo(scenario: str) -> dict:
+def run_demo(scenario: str, *, trace_sink=None) -> dict:
     if scenario in ("durable-retry", "approval-expiry", "approval-revocation", "ticket-revision", "ticket-revision-replay"):
         with TemporaryDirectory() as directory:
-            return _run_demo(scenario, Path(directory) / "support.sqlite")
-    return _run_demo(scenario)
+            return _run_demo(scenario, Path(directory) / "support.sqlite", trace_sink=trace_sink)
+    return _run_demo(scenario, trace_sink=trace_sink)
 
 
-def _run_demo(scenario: str, db_path: Path | None = None) -> dict:
+def _run_demo(scenario: str, db_path: Path | None = None, *, trace_sink=None) -> dict:
     requester = Actor("tenant-a", "agent", frozenset({"support:read", "support:write"}))
     approver = Actor("tenant-a", "reviewer", frozenset({"support:read", "support:approve"}))
     foreign = Actor("tenant-b", "agent", requester.scopes)
@@ -63,7 +64,7 @@ def _run_demo(scenario: str, db_path: Path | None = None) -> dict:
     now = 10_000_000_000
     def open_workflow():
         return SupportWorkflow(tickets, chain_for, db_path=db_path,
-                               approval_ttl_seconds=5, clock_ns=lambda: now,
+                               approval_ttl_seconds=5, clock_ns=lambda: now, trace_sink=trace_sink,
                                max_read_attempts=3 if scenario in READ_RETRY_SCENARIOS else 1)
 
     workflow = open_workflow()
@@ -182,8 +183,10 @@ SCENARIOS = ("approved-replay", "cross-tenant", "no-approval", "self-approval",
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scenario", choices=SCENARIOS)
+    parser.add_argument("--trace", action="store_true", help="Emit content-free support action JSONL to stderr")
     args = parser.parse_args()
-    print(json.dumps(run_demo(args.scenario), sort_keys=True))
+    sink = (lambda event: print(json.dumps(event, sort_keys=True), file=sys.stderr)) if args.trace else None
+    print(json.dumps(run_demo(args.scenario, trace_sink=sink), sort_keys=True))
 
 
 if __name__ == "__main__":

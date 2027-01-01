@@ -4,10 +4,11 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from functools import wraps
 from hashlib import sha256
 from pathlib import Path
 from threading import Lock
-from time import time_ns
+from time import perf_counter_ns, time_ns
 from typing import Annotated, Callable, Literal
 from uuid import uuid4
 
@@ -262,6 +263,60 @@ class _SimulatedRollback(Exception):
     pass
 
 
+# These are fixed workflow state codes, never adapter text or external labels.
+_ACTION_OUTCOMES = frozenset({
+    "already_attached", "approval_expired", "approval_outcome_unknown",
+    "approval_required", "approval_revoked", "approval_unavailable", "approved",
+    "attached", "connector_unavailable", "draft_ready", "grounding_abstained",
+    "idempotency_conflict", "invalid_tool_call", "not_authorized", "query_unavailable",
+    "read_retry_exhausted", "replayed", "ticket_revision_changed",
+    "ticket_revision_outcome_unknown", "ticket_revision_unavailable",
+    "ticket_revision_updated", "write_outcome_unknown",
+})
+
+
+def _safe_trace_time(clock):
+    try:
+        value = clock()
+    except Exception:
+        return None
+    return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
+
+
+def _observe_action(method):
+    """Emit after the action returns/raises, outside its storage transaction."""
+    @wraps(method)
+    def observed(self, *args, **kwargs):
+        sink = self._trace_sink
+        if sink is None:
+            return method(self, *args, **kwargs)
+        started = _safe_trace_time(self._trace_clock_ns)
+        outcome, attempts = "operation_error", None
+        try:
+            result = method(self, *args, **kwargs)
+            if (isinstance(result, Outcome) and type(result.code) is str and
+                    result.code in _ACTION_OUTCOMES):
+                outcome = result.code
+                if type(result.read_attempts) is int and 0 <= result.read_attempts <= 3:
+                    attempts = result.read_attempts
+            elif method.__name__ == "review_draft":
+                outcome = "reviewed" if isinstance(result, Draft) else "not_authorized"
+            return result
+        finally:
+            # No arguments, persisted identifiers, exception detail or raw content.
+            # Trace failures must never replace an actual result or exception.
+            try:
+                ended = _safe_trace_time(self._trace_clock_ns)
+                elapsed = (round((ended - started) / 1_000_000, 3)
+                           if started is not None and ended is not None and ended >= started
+                           else None)
+                sink({"event": "support.action.v1", "action": method.__name__,
+                      "outcome": outcome, "read_attempts": attempts, "elapsed_ms": elapsed})
+            except Exception:
+                pass
+    return observed
+
+
 class SupportWorkflow:
     """Synthetic scoped read, grounded draft, explicit approval, guarded write.
 
@@ -272,10 +327,14 @@ class SupportWorkflow:
     def __init__(self, tickets: list[Ticket], chain_for: Callable[[Ticket], GroundedChain],
                  *, db_path: str | Path | None = None,
                  approval_ttl_seconds: int = 300, clock_ns: Callable[[], int] = time_ns,
-                 max_read_attempts: int = 1):
+                 max_read_attempts: int = 1,
+                 trace_sink: Callable[[dict], None] | None = None,
+                 trace_clock_ns: Callable[[], int] = perf_counter_ns):
         if type(max_read_attempts) is not int or not 1 <= max_read_attempts <= 3:
             raise ValueError("Read attempts must be an integer from 1 to 3")
         self._max_read_attempts = max_read_attempts
+        self._trace_sink = trace_sink
+        self._trace_clock_ns = trace_clock_ns
         if type(approval_ttl_seconds) is not int or not 1 <= approval_ttl_seconds <= 86400:
             raise ValueError("Approval TTL must be an integer from 1 to 86400 seconds")
         self._approval_ttl_ns = approval_ttl_seconds * 1_000_000_000
@@ -292,6 +351,7 @@ class SupportWorkflow:
                     # A stale/restarted worker must never roll back current state.
                     store.initialize_ticket_stamp(ticket.tenant, ticket.ticket_id, stamp)
 
+    @_observe_action
     def advance_ticket(self, ticket: Ticket, *, expected_revision: int) -> Outcome:
         """Trusted host transition, not a tool endpoint or a remote CRM update.
 
@@ -345,6 +405,7 @@ class SupportWorkflow:
         with self._store.transaction() as store:
             return store.count()
 
+    @_observe_action
     def prepare(self, actor: Actor, ticket_id: str) -> Outcome:
         attempts = 0
         retry_enabled = self._max_read_attempts > 1
@@ -422,6 +483,7 @@ class SupportWorkflow:
             store.put_draft(draft)
         return outcome("draft_ready", draft_id=draft.draft_id)
 
+    @_observe_action
     def review_draft(self, actor: Actor, draft_id: str) -> Draft | None:
         """Show the immutable answer and evidence to its requester or scoped reviewer."""
         if "support:read" not in actor.scopes:
@@ -442,6 +504,7 @@ class SupportWorkflow:
             return None
         return value if type(value) is int and value >= 0 else None
 
+    @_observe_action
     def approve(self, approver: Actor, draft_id: str) -> Outcome:
         if not {"support:read", "support:approve"} <= approver.scopes:
             return Outcome("not_authorized")
@@ -461,6 +524,7 @@ class SupportWorkflow:
                                                       now, now + self._approval_ttl_ns))
             return Outcome("approved", approval_id=approval_id)
 
+    @_observe_action
     def revoke(self, approver: Actor, approval_id: str) -> Outcome:
         """Trusted reviewer action; revokes only that grant, never an attachment."""
         if not {"support:read", "support:approve"} <= approver.scopes:
@@ -482,6 +546,7 @@ class SupportWorkflow:
             return Outcome("approval_outcome_unknown")
         return Outcome("approval_revoked")
 
+    @_observe_action
     def execute(self, actor: Actor, raw_call: dict, *, fail_before_write: bool = False,
                 fail_before_commit: bool = False, fail_after_commit: bool = False) -> Outcome:
         """Recheck scope and grant binding before every write or replay.
