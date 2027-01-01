@@ -320,6 +320,62 @@ discarding partial iterators, blocking stale retries (including the last
 attempt), an exhausted read budget, unclassified failures, failed generation,
 and exact authorized write reconciliation without retrieving again.
 
+### Opt-in support action diagnostics
+
+Query traces describe retrieval and generation, but not the decisions made
+before a query, reviewer actions, or the mock write boundary. To observe
+those decisions without changing the original CLI JSON summary, enable
+action-level JSONL on stderr:
+
+```bash
+python -m src.support_demo read-retry-recovered --trace
+python -m src.support_demo read-retry-stale --trace
+python -m src.support_demo durable-retry --trace
+python -m src.support_demo cross-tenant --trace
+python -m unittest discover -s tests -p "test_support_trace.py" -v
+```
+
+A trusted caller may also supply `trace_sink=events.append` (or its own
+collector) when constructing `SupportWorkflow`. By default no action
+events are emitted. Each `support.action.v1` event has exactly five fields:
+`event`, `action`, `outcome`, `read_attempts` and `elapsed_ms`. The action
+is one of `prepare`, `review_draft`, `approve`, `revoke`, `execute` or
+`advance_ticket`; the outcome is a fixed workflow code (`reviewed` for a
+successful draft read and `operation_error` for an unexpected exception).
+The retry count is a bounded integer only when the opt-in preparation
+retry policy reports it, otherwise null. Elapsed milliseconds cover the
+whole action, measured with a monotonic clock independent of the approval
+clock; invalid or unavailable timing is null, not a false zero. For
+example, a deterministic test with injected timing observes:
+
+```json
+{"event":"support.action.v1","action":"prepare","outcome":"draft_ready","read_attempts":2,"elapsed_ms":1.5}
+```
+
+| Synthetic diagnostic sequence | What the operator learns | Mock attachments |
+|---|---|---:|
+| prepare: `not_authorized` | Tenant decision before retrieval | 0 |
+| prepare: `draft_ready` (2 reads), review, approve, attach | Transient read recovered; write still needed approval | 1 |
+| prepare: `read_retry_exhausted` (3 reads) | Retry budget exhausted; no generation or write | 0 |
+| advance_ticket: `ticket_revision_updated`, prepare: `ticket_revision_changed` (1 read) | A stale read was blocked instead of retried | 0 |
+| execute: `connector_unavailable`, `write_outcome_unknown`, `not_authorized`, `replayed`, `already_attached` | Rollback, lost acknowledgement and exact replay are distinct | 1 |
+
+The tests exercise default/opt-in behavior, all 21 actual CLI scenarios,
+retry counts, denied reads, revision changes, and committed receipt
+reconciliation after restart. Events contain no tenant, actor, document,
+ticket, draft, approval or idempotency IDs, questions, evidence, answers,
+or raw exceptions. A trace is a completed action attempt, **not** a count
+of attachments, a persisted audit record or a live service KPI. Nested
+actions emit separately in completion order and concurrent calls may
+interleave; the schema intentionally does not correlate requests. It has
+no external monitoring backend. The caller-provided sink is synchronous,
+runs after the action's storage transaction exits, and should be
+thread-safe/nonblocking when used concurrently. Ordinary sink or clock
+errors are best effort and do not change outcomes, authorization checks,
+retry budgets or writes. Real integrations still need data-retention and
+access policies, an operationally isolated collector, and actual service
+latency/error monitoring.
+
 ### Local durable mock and lost acknowledgement
 
 The default remains the in-memory tool contract. Passing a trusted filesystem
