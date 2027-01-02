@@ -376,6 +376,64 @@ retry budgets or writes. Real integrations still need data-retention and
 access policies, an operationally isolated collector, and actual service
 latency/error monitoring.
 
+### Offline support workflow release gate
+
+Run the real 21-scenario local workflow before changing the retrieval, approval
+or attachment contract. The gate checks each scenario against an independent,
+explicit contract: exact ordered action/outcome/attempt tuples, all five trace
+fields and finite timing, retrieval and generation counts (generation only in
+the five opt-in retry fixtures), and final mock attachment counts. Changing
+the scenario catalog without updating the contract blocks the release.
+
+```bash
+python -m src.support_release_gate
+python -m src.support_release_gate --simulate-trace-loss durable-retry
+python -m unittest discover -s tests -p "test_support_release_gate.py" -v
+```
+
+The first command emits deterministic JSON (no variable elapsed times) and
+exits **0** for a passing rehearsal. The second deliberately drops one
+diagnostic event in the real durable replay and exits **2**: the write still
+occurs in its temporary database, but its trace no longer satisfies the
+contract. This is a release decision, not a write rollback or a change to
+the workflow's best-effort diagnostic behavior. The CI offline job runs the
+normal gate after its regression tests.
+
+| Observed passing rehearsal (synthetic) | Count |
+|---|---:|
+| Scenarios covering the contract | 21 / 21 |
+| Completed action events | 92 |
+| Retrieval calls | 26 |
+| Execute attempts | 35 |
+| Attachments verified by the mock store | 9 |
+| Execute outcomes reporting `attached` | 6 |
+| Unknown write acknowledgement attempts | 3 |
+| Authorized replay attempts | 7 |
+
+The report exposes per-scenario, verified counts and fixed reason codes.
+The **9** attachment rows come from the mock store (memory or SQLite), not
+from counting traces. Unknown acknowledgements and replays are separate
+execute outcomes; a replay is not another committed attachment. For example,
+the durable-retry scenario reports one actual attachment, one unknown
+acknowledgement and one replay, even though no execute outcome says
+`attached`. The deliberately incomplete trace reports 20/21 scenarios
+passing, a blocked durable-retry row with seven of eight expected events,
+and no aggregate verified totals. All received events are counted, but their payloads are retained only up to
+expected count plus one, enough to block without collecting a growing log.
+Malformed or inconsistent summaries, unexpected action codes, missing/extra
+events, invalid or unavailable timing, and execution failures block the gate;
+raw payloads and exception messages are never copied into its report.
+
+Use the blocked scenario and reason code to reproduce the failure via
+`python -m src.support_demo <scenario> --trace`. Inspect the underlying
+fixture/store and diagnose the changed contract rather than changing an
+expected value to silence a regression. Intentional contract changes should
+update the independent expectation and focused failure test together. Do not
+infer a production error budget, latency SLO, unresolved-write rate, CRM
+integration result or guaranteed audit completeness from these deterministic
+synthetic replays: the action trace is anonymous and not correlated across
+requests, and final counts are for the disposable local mock stores only.
+
 ### Local durable mock and lost acknowledgement
 
 The default remains the in-memory tool contract. Passing a trusted filesystem
